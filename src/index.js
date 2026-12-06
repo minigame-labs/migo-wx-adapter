@@ -20,7 +20,9 @@
 // as it is on `migo` directly; this adapter cannot manufacture capabilities
 // the runtime doesn't have. Beside wx it publishes the platform's own globals
 // a mini-game reaches for -- WXWebAssembly and requirePlugin -- written in
-// terms of migo.*.
+// terms of migo.*, and takes away the one family of the engine's globals the
+// platform's global object does not have and mini-game code decides by: Web
+// Audio's interfaces (see hideWebAudio).
 
 import { installRequirePlugin, registerPluginProvider } from "./require-plugin.js";
 import { createUnityPlugin } from "./plugins/unity.js";
@@ -59,11 +61,39 @@ if (!globalThis.__migoWxAdapterInjected) {
   });
 
   publishWXWebAssembly(globalThis.migo);
+  hideWebAudio(globalThis);
 
   // requirePlugin and the plugins the platform hosts that this adapter provides: UnityPlugin, the start-up of a
   // Tuanjie (Unity) mini-game export (src/plugins/unity.js).
   registerPluginProvider("UnityPlugin", createUnityPlugin);
   installRequirePlugin(globalThis, globalThis.migo);
+}
+
+// The platform's global object has no Web Audio: a mini-game reaches it through wx.createWebAudioContext(), whose
+// context makes every node. The engine installs Web Audio's interfaces as globals for web content, which a browser's
+// environment needs (migo-web-adapter builds on them). Seen from a mini-game they are a capability the platform does not
+// offer, and code that chooses its audio by `window.AudioContext` takes a path it never takes there: an Egret
+// mini-game export then loads each sound through XMLHttpRequest, which a mini-game's weapp-adapter answers with
+// wx.request, which fails for a path in the package -- and its loading never ends. wx.createWebAudioContext() is
+// unchanged: the engine makes its context without these names.
+function hideWebAudio(global) {
+  // Web Audio's interfaces, by the Web Audio API's IDL, and the prefixed constructors browsers once had.
+  const WEB_AUDIO_INTERFACES = [
+    "AnalyserNode", "AudioBuffer", "AudioBufferSourceNode", "AudioContext", "AudioDestinationNode", "AudioListener",
+    "AudioNode", "AudioParam", "AudioParamMap", "AudioProcessingEvent", "AudioScheduledSourceNode", "AudioWorklet",
+    "AudioWorkletNode", "BaseAudioContext", "BiquadFilterNode", "ChannelMergerNode", "ChannelSplitterNode",
+    "ConstantSourceNode", "ConvolverNode", "DelayNode", "DynamicsCompressorNode", "GainNode", "IIRFilterNode",
+    "MediaElementAudioSourceNode", "MediaStreamAudioDestinationNode", "MediaStreamAudioSourceNode",
+    "MediaStreamTrackAudioSourceNode", "OfflineAudioCompletionEvent", "OfflineAudioContext", "OscillatorNode",
+    "PannerNode", "PeriodicWave", "ScriptProcessorNode", "StereoPannerNode", "WaveShaperNode",
+    "webkitAudioContext", "webkitOfflineAudioContext",
+  ];
+  for (const name of WEB_AUDIO_INTERFACES) {
+    if (!Object.prototype.hasOwnProperty.call(global, name)) continue;
+    if (!Reflect.deleteProperty(global, name)) {
+      throw new Error(`@minigame-labs/migo-wx-adapter: the global ${name} cannot be removed, and the platform has none`);
+    }
+  }
 }
 
 // The platform's wasm global. Its `instantiate` takes the path of a .wasm file in the game's
