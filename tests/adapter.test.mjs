@@ -47,6 +47,16 @@ const PACKAGE = {
 Object.defineProperty(globalThis, "migo", {
   value: fakeMigo, writable: true, configurable: true, enumerable: true,
 });
+// The engine's Web Audio interfaces, as it installs them for web content (writable, configurable, not enumerable), and
+// one global of another family that stays.
+class FakeAudioContext {}
+fakeMigo.createWebAudioContext = () => new FakeAudioContext();
+const WEB_AUDIO = ["AudioContext", "OfflineAudioContext", "AudioNode", "GainNode", "AudioBuffer", "PeriodicWave", "webkitAudioContext"];
+for (const name of WEB_AUDIO) {
+  Object.defineProperty(globalThis, name, { value: name === "AudioContext" ? FakeAudioContext : class {}, writable: true, configurable: true });
+}
+const stays = class Path2D {};
+Object.defineProperty(globalThis, "Path2D", { value: stays, writable: true, configurable: true });
 
 const { default: wx } = await import("../src/index.js");
 
@@ -71,6 +81,16 @@ assert.equal(typeof wx.updateHostApp, "undefined", "migo's own name is not a wx 
 // 4. globalThis.wx is the published object.
 assert.equal(globalThis.wx, wx, "globalThis.wx is set");
 assert.equal(globalThis.__migoWxAdapterInjected, true);
+
+// 4b. The platform's global object has no Web Audio: the engine's interfaces are gone, and code that looks for one --
+//     an engine choosing its audio by window.AudioContext -- finds none. Web Audio is wx.createWebAudioContext().
+for (const name of WEB_AUDIO) {
+  assert.equal(name in globalThis, false, `${name} is not a global`);
+}
+assert.equal(typeof AudioContext, "undefined", "typeof AudioContext, as on the platform");
+assert.equal(globalThis.Path2D, stays, "a global of another family stays");
+assert.equal(wx.createWebAudioContext, fakeMigo.createWebAudioContext, "wx.createWebAudioContext is migo's");
+assert.ok(wx.createWebAudioContext() instanceof FakeAudioContext, "and still makes a context");
 
 // 5. WXWebAssembly: instantiate takes a path in the package and reads it through the engine's
 //    file system; everything else is WebAssembly's own.
