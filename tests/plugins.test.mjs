@@ -116,6 +116,42 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
 }
 
 // =====================================================================================================================
+// requirePlugin of a game engine plugin: declared with a `path`, its code in that folder of the package
+{
+  const gameJson = JSON.stringify({ plugins: {
+    cocos: { provider: "wx7095f7fa398a2f30", version: "3.8.0", path: "cocos/" },
+    noManifest: { provider: "wx01", version: "1", path: "missing" },
+    noPath: { provider: "wx02", version: "1" },
+  } });
+  const files = { "game.json": gameJson, "cocos/plugin.json": JSON.stringify({ main: "./base.js" }) };
+  const loaded = [];
+  const global = {
+    // The engine's package module loader: what it evaluates a package file as, by the file's path in the package.
+    [Symbol.for("migo.packageModule")]: (path) => { loaded.push(path); return { file: path }; },
+  };
+  installRequirePlugin(global, { getFileSystemManager: () => fakeFileSystem(files) });
+
+  const engine = global.requirePlugin("cocos");
+  assert.deepEqual(engine, { file: "/cocos/base.js" }, "the plugin's exports are its entry's, plugin.json's main in its folder");
+  assert.equal(global.requirePlugin("cocos"), engine, "made once");
+  const chunk = global.requirePlugin("cocos/coordinates-converts-utils-bf8713a9.js");
+  assert.deepEqual(chunk, { file: "/cocos/coordinates-converts-utils-bf8713a9.js" }, "a file of the plugin, by its path in the plugin");
+  assert.deepEqual(loaded, ["/cocos/base.js", "/cocos/coordinates-converts-utils-bf8713a9.js"], "each loaded once, from the package root");
+
+  assert.throws(() => global.requirePlugin("noManifest"), /plugin "noManifest" has no readable missing\/plugin.json/,
+    "a plugin folder without its plugin.json names no entry");
+  assert.throws(() => global.requirePlugin("noPath"), /plugin "noPath" is not defined: this platform provides no plugin/,
+    "a declared plugin with neither a provider here nor a folder is not defined");
+  assert.throws(() => global.requirePlugin("other/file.js"), /plugin "other" is not defined: game.json declares no plugin/,
+    "a file of an undeclared plugin is not defined either");
+
+  // An engine without the package module loader: the plugin cannot be loaded, and says why.
+  const old = {};
+  installRequirePlugin(old, { getFileSystemManager: () => fakeFileSystem(files) });
+  assert.throws(() => old.requirePlugin("cocos"), /this engine loads no package module by its path/);
+}
+
+// =====================================================================================================================
 // parseDataPackage
 {
   // "Data/资源.bin" is a three-byte UTF-8 path, "\u{1F3B2}.txt" a four-byte one.
