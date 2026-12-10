@@ -13,7 +13,8 @@
 //     canvas, the context attributes, `IsWxGame`.
 //   - `UnityLoader.SystemInfo` (a global the framework reads bare) and `UnityLoader.UnityCache.XMLHttpRequest`, the
 //     request class its web requests are made with.
-//   - `GameGlobal.Module`, the engine's module, which the SDK calls into (SendMessage).
+//   - `GameGlobal.Module`, the engine's module, which the SDK calls into (SendMessage), and the same module as
+//     `GameGlobal.unityNamespace.Module`, where the SDK's audio reads it (a clip's bytes from its heap, its callbacks).
 //   - What the framework and the SDK call on the manager: `Logger`, `TimeLogger`, `reporter`, `fs`, `isVisible`,
 //     `getCachePath`, `PLUGIN_CACHE_PATH` (made when the manager is), `hideLoadingPage`, `font`, and the rest below.
 //
@@ -381,9 +382,14 @@ export function createUnityPlugin(options) {
       const data = this._dataPackage();
       wasmcode
         .then(() => {
-          // The SDK reaches the engine's module as GameGlobal.Module (its SendMessage, its exports): nothing in the
-          // package publishes it, so the plugin does.
-          (globalThis.GameGlobal || globalThis).Module = Module;
+          // The SDK reaches the engine's module as GameGlobal.Module (its SendMessage, its exports) and, in its audio,
+          // as GameGlobal.unityNamespace.Module: a clip is read from that module's heap when it loads, and its
+          // callbacks go through it. Nothing in the package publishes either, so the plugin does -- on the namespace
+          // the SDK reads, which is the one game.js hands over unless something replaced the global first.
+          const global = globalThis.GameGlobal || globalThis;
+          global.Module = Module;
+          ns.Module = Module;
+          if (global.unityNamespace && global.unityNamespace !== ns) global.unityNamespace.Module = Module;
           const ready = ns.UnityModule(Module);
           data
             .then((buffer) => {
