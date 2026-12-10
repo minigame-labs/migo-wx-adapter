@@ -303,6 +303,10 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   const errors = [];
   manager.onLogError = (error) => errors.push(error);
 
+  // The SDK's own namespace global, made by its index.js when that runs before game.js publishes the one it hands over.
+  const sdkNamespace = {};
+  globalThis.GameGlobal.unityNamespace = sdkNamespace;
+
   // As game.js has it: startGame, then the manager published as GameGlobal.manager.
   manager.startGame();
   assert.equal(t.seen.calls, 0, "the engine does not start inside startGame");
@@ -327,6 +331,8 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   const Module = prepared[0];
   assert.equal(manager.gameInstance, Module);
   assert.equal(globalThis.GameGlobal.Module, Module, "GameGlobal.Module, which the SDK calls SendMessage on");
+  assert.equal(t.ns.Module, Module, "unityNamespace.Module, where the SDK's audio reads a clip from the heap");
+  assert.equal(sdkNamespace.Module, Module, "on GameGlobal.unityNamespace too, the object the SDK's audio reads, when it is another");
   assert.equal(Module.canvas, t.canvas);
   assert.equal(t.canvas.id, "canvas", "the canvas has an id for the engine's selector");
   assert.equal(Module.IsWxGame, true);

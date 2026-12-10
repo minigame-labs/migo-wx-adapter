@@ -89,7 +89,7 @@ RuntimeConfig config = new RuntimeConfig.Builder(context)
 `UnityPlugin` 依据导出包、其 framework 与 SDK 对它的要求实现：game.js 创建的 manager（`new UnityManager(config)`、
 `onLaunchProgress`、`onModulePrepared`、`startGame`，以及 framework 与 SDK 在它上面调用的成员）；经 `WXWebAssembly` 从
 `wasmcode` 分包实例化 wasm；从 `data-package` 分包或构建的 CDN 取数据包（`TuanjieWebData1.0` / `UnityWebData1.0`），写入引擎的文件系统；
-引擎的持久目录 `/idbfs`（PlayerPrefs、存档）存在游戏的用户数据目录而不是 IndexedDB；`UnityLoader.SystemInfo` 与 `GameGlobal.Module`。
+引擎的持久目录 `/idbfs`（PlayerPrefs、存档）存在游戏的用户数据目录而不是 IndexedDB；`UnityLoader.SystemInfo`；引擎模块发布为 `GameGlobal.Module` 与 `unityNamespace.Module`（SDK 的音频从后者读）。
 平台自家插件为其产品附加的部分——启动封面、下载缓存、启动上报——这里没有：启动事件照常触发，上报不发往任何地方。migo-conformance
 套件用编辑器的小游戏导出构建一个团结关卡，经本适配层在 migo 上运行（`games/tuanjie`，`game-tuanjie-cube-drop-minigame`）。
 

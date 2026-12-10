@@ -94,7 +94,7 @@ its own `requirePlugin` before the adapter keeps it.
 on it); the wasm from the `wasmcode` subpackage through `WXWebAssembly`; the data package (`TuanjieWebData1.0` /
 `UnityWebData1.0`) from the `data-package` subpackage or the build's CDN, written into the engine's file system; the
 engine's persistent `/idbfs` (PlayerPrefs, saves) kept in the game's user data instead of IndexedDB; `UnityLoader.SystemInfo`
-and `GameGlobal.Module`. What the platform's own plugin adds for its product -- a launch cover, a download cache, launch
+and the engine's module as `GameGlobal.Module` and `unityNamespace.Module` (the SDK's audio reads it there). What the platform's own plugin adds for its product -- a launch cover, a download cache, launch
 reports -- is not here: the launch events still fire, and reports go nowhere. The migo-conformance suite builds a
 Tuanjie level through the editor's mini-game export and runs it on migo with this adapter
 (`games/tuanjie`, `game-tuanjie-cube-drop-minigame`).
