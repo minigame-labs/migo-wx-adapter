@@ -13,6 +13,12 @@ const fakeMigo = {
   clearStorage: () => {},
   // migo's brand-free name for an API wx names after itself.
   updateHostApp: () => {},
+  // Requests the platform's reference says only the open data domain has (and two its main domain has).
+  getFriendCloudStorage: () => {},
+  getGroupCloudStorage: () => {},
+  getUserCloudStorage: () => {},
+  setUserCloudStorage: () => {},
+  getGroupMembersInfo: () => {},
   // Gamepads are a wx API (device/gamepad) -- they reach wx like any other.
   getGamepads: () => [],
   onGamepadConnected: () => {},
@@ -66,10 +72,11 @@ assert.equal(wx.createCanvas, fakeMigo.createCanvas, "wx.createCanvas === migo.c
 assert.equal(wx.getSystemInfoSync, fakeMigo.getSystemInfoSync);
 assert.equal(wx.clearStorage, fakeMigo.clearStorage);
 
-// 2. Every migo name reaches wx -- nothing on migo is kept off wx. Gamepads
-//    included: they are wx's own device API, not a browser-only extra.
+// 2. Every migo name reaches wx -- nothing on migo is kept off wx, but the ten APIs the platform's reference gives only
+//    to the open data domain (3. below). Gamepads included: they are wx's own device API, not a browser-only extra.
+const OPEN_DATA_ONLY = ["getFriendCloudStorage", "getGroupCloudStorage", "getUserCloudStorage"];
 for (const key of Object.getOwnPropertyNames(fakeMigo)) {
-  if (key === "updateHostApp") continue;
+  if (key === "updateHostApp" || OPEN_DATA_ONLY.includes(key)) continue;
   assert.equal(wx[key], fakeMigo[key], `wx.${key} === migo.${key}`);
 }
 
@@ -77,6 +84,13 @@ for (const key of Object.getOwnPropertyNames(fakeMigo)) {
 //    under it.
 assert.equal(wx.updateWeChatApp, fakeMigo.updateHostApp, "wx.updateWeChatApp === migo.updateHostApp");
 assert.equal(typeof wx.updateHostApp, "undefined", "migo's own name is not a wx name");
+// The open data domain's APIs are not the main domain's: a Cocos 2.x downloader reads these two to tell the domains apart.
+for (const name of OPEN_DATA_ONLY) {
+  assert.equal(typeof wx[name], "undefined", `wx.${name}: only the open data domain has it`);
+  assert.equal(typeof fakeMigo[name], "function", `migo.${name} stays the engine's`);
+}
+assert.equal(wx.setUserCloudStorage, fakeMigo.setUserCloudStorage, "the main domain's cloud storage call is wx's");
+assert.equal(wx.getGroupMembersInfo, fakeMigo.getGroupMembersInfo, "a main-domain API that names the open data domain is wx's");
 
 // 4. globalThis.wx is the published object.
 assert.equal(globalThis.wx, wx, "globalThis.wx is set");

@@ -20,9 +20,10 @@
 // as it is on `migo` directly; this adapter cannot manufacture capabilities
 // the runtime doesn't have. Beside wx it publishes the platform's own globals
 // a mini-game reaches for -- WXWebAssembly and requirePlugin -- written in
-// terms of migo.*, and takes away the one family of the engine's globals the
-// platform's global object does not have and mini-game code decides by: Web
-// Audio's interfaces (see hideWebAudio).
+// terms of migo.*, and takes away what the engine publishes and the platform's
+// main domain does not have, which mini-game code decides by: Web Audio's
+// interfaces (see hideWebAudio) and the open data domain's APIs (see
+// OPEN_DATA_DOMAIN_ONLY).
 
 import { installRequirePlugin, registerPluginProvider } from "./require-plugin.js";
 import { createUnityPlugin } from "./plugins/unity.js";
@@ -33,6 +34,18 @@ import { createUnityPlugin } from "./plugins/unity.js";
 const WX_NAMES = {
   updateHostApp: "updateWeChatApp",
 };
+
+// The ten APIs the platform's reference says are "only available in the open data domain" (the sub-domain a game
+// renders its friend ranking in): its main domain's `wx` has none of them. The engine publishes each one on `migo` -- as
+// a request the host may not answer -- so that every domain of content has the capability's name. Seen from a main-domain
+// game they are a capability the platform does not offer, and code decides by them: a Cocos Creator 2.x export's
+// downloader takes `wx.getGroupCloudStorage && wx.getFriendCloudStorage` to mean "this is the open data domain" and
+// then uses `{}` as its file system manager, so the first `fs.access` throws and the game never starts.
+const OPEN_DATA_DOMAIN_ONLY = new Set([
+  "getFriendCloudStorage", "getGroupCloudStorage", "getUserCloudStorage", "getUserCloudStorageKeys",
+  "getPotentialFriendList", "getGroupInfo", "modifyFriendInteractiveStorage", "shareMessageToFriend",
+  "sendGiftToFriend", "getFriendSendGiftStatus",
+]);
 
 if (!globalThis.__migoWxAdapterInjected) {
   globalThis.__migoWxAdapterInjected = true;
@@ -49,6 +62,7 @@ if (!globalThis.__migoWxAdapterInjected) {
   const keys = Object.getOwnPropertyNames(globalThis.migo);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
+    if (OPEN_DATA_DOMAIN_ONLY.has(key)) continue;
     // Mirror the descriptor as-is, the same way the engine's own namespace
     // projection does: preserves getters/setters and writability rather
     // than flattening everything to a plain value copy.
