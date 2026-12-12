@@ -25,7 +25,8 @@ export function registerPluginProvider(name, factory) {
 function declaredPlugins(migo) {
   try {
     const text = migo.getFileSystemManager().readFileSync("game.json", "utf8");
-    const json = JSON.parse(String(text));
+    // An editor's byte order mark is not part of the JSON; the platform's tools read past it.
+    const json = JSON.parse(String(text).replace(/^\uFEFF/, ""));
     return json && typeof json.plugins === "object" && json.plugins !== null ? json.plugins : {};
   } catch {
     return null;
