@@ -103,6 +103,13 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   assert.throws(() => global.requirePlugin("Undeclared"), /plugin "Undeclared" is not defined: game.json declares no plugin of that name/,
     "a provided plugin the game does not declare is not defined");
 
+  // A game.json an editor wrote with a byte order mark declares its plugins as one without.
+  const marked = {};
+  installRequirePlugin(marked, { getFileSystemManager: () => fakeFileSystem({ "game.json": `\uFEFF${gameJson}` }) });
+  assert.throws(() => marked.requirePlugin("Undeclared"), /plugin "Undeclared" is not defined: game.json declares no plugin of that name/,
+    "a byte order mark does not make game.json unreadable, which would let any provided plugin be required");
+  assert.deepEqual(marked.requirePlugin("TestPlugin").default, "the plugin's exports", "and a declared one is still required");
+
   // game.json unreadable (a game run without one): every provided plugin may be required.
   const bare = {};
   installRequirePlugin(bare, { getFileSystemManager: () => fakeFileSystem({}) });
