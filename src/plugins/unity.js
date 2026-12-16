@@ -12,7 +12,7 @@
 //     package, which it waits for as "wasm-preloadAssets" and which is written into its file system in `preRun`; the
 //     canvas, the context attributes, `IsWxGame`.
 //   - `UnityLoader.SystemInfo` (a global the framework reads bare) and `UnityLoader.UnityCache.XMLHttpRequest`, the
-//     request class its web requests are made with.
+//     request class its web requests are made with (unityCacheRequestClass).
 //   - `GameGlobal.Module`, the engine's module, which the SDK calls into (SendMessage), and the same module as
 //     `GameGlobal.unityNamespace.Module`, where the SDK's audio reads it (a clip's bytes from its heap, its callbacks).
 //   - What the framework and the SDK call on the manager: `Logger`, `TimeLogger`, `reporter`, `fs`, `isVisible`,
@@ -113,6 +113,197 @@ function download(wx, url) {
       fail: (err) => reject(new Error(`UnityPlugin: ${url}: ${err && err.errMsg}`)),
     });
   });
+}
+
+// `UnityLoader.UnityCache.XMLHttpRequest`: the class the framework makes the engine's web requests with
+// (UnityWebRequest, and the engine's own -- Unity Analytics asks its server for a configuration as the first scene
+// loads). The framework's `_JS_WebRequest_*` uses one in two ways:
+//
+//   - as a fetch: `openAndSend(url, init)` -- taken off the request and called bare -- for a promise of a response
+//     with `status`, `url`, `headers` (`entries()`), `parsedBody` (the body's bytes) and `originXHR` (the request);
+//     `init` has the method, the headers and the body (a view of the engine's heap). It reads `signal.aborted` to tell
+//     an abort from a failure, and `paramsCache.method` and `.url` -- in its error handler too, so they are there from
+//     the start -- to decide on a retry;
+//   - as an XMLHttpRequest (`open`, `send`, `responseType`, `onload`, `status`, `response`; `onerror`, `ontimeout`,
+//     `onabort`), for an asset bundle and a retry, reading `isReadFromCache` and handing it an `onsave`.
+//
+// The platform's class keeps a download cache; this one keeps none, so nothing is read from a cache and nothing is
+// saved (no `onsave`). A request is wx.request, its body copied as it is sent: the engine's heap may move after.
+export function unityCacheRequestClass(wx) {
+  const OPENED = 1, DONE = 4;
+  class UnityCacheXMLHttpRequest {
+    constructor() {
+      this.readyState = 0;
+      this.status = 0;
+      this.statusText = "";
+      this.response = null;
+      this.responseText = "";
+      this.responseType = "";
+      this.responseURL = "";
+      this.timeout = 0;
+      this.withCredentials = false;
+      this.upload = {};
+      for (const type of ["readystatechange", "loadstart", "progress", "load", "error", "timeout", "abort", "loadend", "save"]) {
+        this[`on${type}`] = null;
+      }
+      this.isReadFromCache = false;
+      this.paramsCache = { method: "", url: "" };
+      this.postData = undefined;
+      this.signal = { aborted: false };
+      this._headers = {};
+      this._responseHeaders = {};
+      this._task = null;
+      this._pending = null;
+      this._done = false;
+      this.openAndSend = (url, init) => this._openAndSend(url, init || {});
+    }
+
+    open(method, url) {
+      this.paramsCache = { method: String(method || "GET").toUpperCase(), url: String(url) };
+      this._headers = {};
+      this._responseHeaders = {};
+      this.status = 0;
+      this.response = null;
+      this.responseText = "";
+      this._task = null;
+      this._done = false;
+      this._state(OPENED);
+    }
+
+    setRequestHeader(name, value) { this._headers[String(name)] = String(value); }
+    getResponseHeader(name) {
+      const want = String(name).toLowerCase();
+      const key = Object.keys(this._responseHeaders).find((k) => k.toLowerCase() === want);
+      return key === undefined ? null : String(this._responseHeaders[key]);
+    }
+    getAllResponseHeaders() {
+      return Object.keys(this._responseHeaders).map((k) => `${k.toLowerCase()}: ${this._responseHeaders[k]}\r\n`).join("");
+    }
+    overrideMimeType() {}
+
+    send(body) {
+      if (this.readyState !== OPENED) throw new Error("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.");
+      this.postData = body;
+      let data = body;
+      if (ArrayBuffer.isView(body)) data = body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength);
+      else if (body instanceof ArrayBuffer) data = body.slice(0);
+      const binary = this.responseType === "arraybuffer";
+      const options = {
+        url: this.paramsCache.url,
+        method: this.paramsCache.method,
+        header: { ...this._headers },
+        responseType: binary ? "arraybuffer" : "text",
+        dataType: "text",
+        success: (res) => this._loaded(res),
+        fail: (err) => this._failed(err),
+      };
+      if (data !== undefined && data !== null) options.data = data;
+      if (this.timeout > 0) options.timeout = this.timeout;
+      this._dispatch("loadstart");
+      this._task = wx.request(options);
+    }
+
+    abort() {
+      if (this.signal.aborted) return;
+      this.signal.aborted = true;
+      if (this._task && typeof this._task.abort === "function") this._task.abort();
+      // A request in flight ends now, whether or not the platform reports the abort after.
+      this._settle(null, new Error("Aborted."));
+      if (this._task && !this._done) {
+        this._done = true;
+        this._state(DONE);
+        this._dispatch("abort");
+        this._dispatch("loadend");
+      }
+    }
+
+    _state(state) {
+      this.readyState = state;
+      this._dispatch("readystatechange");
+    }
+
+    _dispatch(type, detail) {
+      const handler = this[`on${type}`];
+      if (typeof handler === "function") handler.call(this, detail === undefined ? { type, target: this } : detail);
+    }
+
+    _loaded(res) {
+      if (this._done) return;
+      this._done = true;
+      this.status = res.statusCode | 0;
+      this._responseHeaders = res.header || {};
+      const data = res.data;
+      if (this.responseType === "arraybuffer") {
+        this.response = data instanceof ArrayBuffer ? data : new ArrayBuffer(0);
+      } else {
+        this.responseText = typeof data === "string" ? data : data == null ? "" : JSON.stringify(data);
+        this.response = this.responseText;
+      }
+      this.responseURL = this.paramsCache.url;
+      this._state(DONE);
+      const size = this.response instanceof ArrayBuffer ? this.response.byteLength : this.responseText.length;
+      this._settle({
+        ok: this.status >= 200 && this.status < 300,
+        status: this.status,
+        statusText: this.statusText,
+        url: this.responseURL,
+        redirected: false,
+        headers: new Map(Object.keys(this._responseHeaders).map((k) => [k.toLowerCase(), String(this._responseHeaders[k])])),
+        parsedBody: new Uint8Array(this.response instanceof ArrayBuffer ? this.response : new ArrayBuffer(0)),
+        originXHR: this,
+      }, null);
+      const progress = { type: "load", target: this, lengthComputable: true, loaded: size, total: size };
+      this._dispatch("load", progress);
+      this._dispatch("loadend", { ...progress, type: "loadend" });
+    }
+
+    _failed(err) {
+      if (this._done) return;
+      this._done = true;
+      const message = String((err && err.errMsg) || "request:fail");
+      const aborted = /abort/i.test(message);
+      const timedOut = !aborted && /time ?out/i.test(message);
+      if (aborted) this.signal.aborted = true;
+      this._state(DONE);
+      this._settle(null, new Error(aborted ? "Aborted." : timedOut ? "Connection timed out." : message));
+      if (aborted) {
+        this._dispatch("abort");
+      } else if (timedOut) {
+        this._dispatch("timeout");
+      } else {
+        // The weapp-adapter's XMLHttpRequest, which the framework's handlers were written against, hands onerror the
+        // platform's errMsg.
+        this._dispatch("error", message);
+      }
+      this._dispatch("loadend");
+    }
+
+    _settle(response, error) {
+      const pending = this._pending;
+      if (!pending) return;
+      this._pending = null;
+      if (error) pending.reject(error);
+      else pending.resolve(response);
+    }
+
+    _openAndSend(url, init) {
+      this.open(init.method || "GET", url);
+      const headers = init.headers || {};
+      for (const name of Object.keys(headers)) this.setRequestHeader(name, headers[name]);
+      if (init.timeout > 0) this.timeout = init.timeout;
+      this.responseType = "arraybuffer";
+      return new Promise((resolve, reject) => {
+        this._pending = { resolve, reject };
+        this.send(init.body);
+      });
+    }
+  }
+  UnityCacheXMLHttpRequest.UNSENT = 0;
+  UnityCacheXMLHttpRequest.OPENED = OPENED;
+  UnityCacheXMLHttpRequest.HEADERS_RECEIVED = 2;
+  UnityCacheXMLHttpRequest.LOADING = 3;
+  UnityCacheXMLHttpRequest.DONE = DONE;
+  return UnityCacheXMLHttpRequest;
 }
 
 function ensureDirectory(fs, path) {
@@ -312,7 +503,7 @@ export function createUnityPlugin(options) {
       this._emit(LAUNCH.launchPlugin);
       const UnityLoader = Object.assign(ns.UnityLoader || {}, {
         SystemInfo: systemInfo(wx, c),
-        UnityCache: { XMLHttpRequest: globalThis.XMLHttpRequest },
+        UnityCache: { XMLHttpRequest: unityCacheRequestClass(wx) },
       });
       ns.UnityLoader = UnityLoader;
       globalThis.UnityLoader = UnityLoader;

@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { installRequirePlugin, registerPluginProvider } from "../src/require-plugin.js";
-import { createUnityPlugin, parseDataPackage, persistentFileSystem } from "../src/plugins/unity.js";
+import { createUnityPlugin, parseDataPackage, persistentFileSystem, unityCacheRequestClass } from "../src/plugins/unity.js";
 
 const encoder = new TextEncoder();
 const bytes = (...values) => new Uint8Array(values);
@@ -346,7 +346,8 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   assert.equal(t.seen.systemInfoAtStart.os, "Android", "UnityLoader.SystemInfo, a global the framework reads bare");
   assert.equal(t.seen.systemInfoAtStart.width, 360);
   assert.equal(t.seen.systemInfoAtStart.mobile, true);
-  assert.equal(globalThis.UnityLoader.UnityCache.XMLHttpRequest, globalThis.XMLHttpRequest);
+  const Request = globalThis.UnityLoader.UnityCache.XMLHttpRequest;
+  assert.equal(typeof new Request().openAndSend, "function", "UnityLoader.UnityCache.XMLHttpRequest, the plugin's request class");
   assert.deepEqual([...new Set(events)].sort((a, b) => a - b), [0, 1, 2, 3, 5, 6], "every launch stage reported");
   assert.equal(events[0], 0, "the plugin's launch first");
   assert.equal(events[events.length - 1], 6, "the game prepared last");
@@ -386,6 +387,113 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   } finally { console.error = quiet; }
   assert.match(failures.join(), /data-package\/d00d\.webgl\.data\.unityweb\.bin\.txt: readFile:fail no such file/, "the missing data package names itself");
   assert.equal(stuckPrepared.length, 0);
+}
+
+// =====================================================================================================================
+// UnityPlugin's request class (UnityLoader.UnityCache.XMLHttpRequest), as the framework's _JS_WebRequest_* uses it
+{
+  const calls = [];
+  const wx = {
+    request(options) {
+      const task = { aborted: 0, abort() { this.aborted++; } };
+      calls.push({ options, task });
+      return task;
+    },
+  };
+  const Request = unityCacheRequestClass(wx);
+
+  // _JS_WebRequest_Create: a request, and its signal handed to the fetch's init before anything is sent. Its error
+  // handler reads paramsCache.method: there before the request is opened (a throw there was a TypeError out of the
+  // engine's first scene).
+  const created = new Request();
+  assert.equal(created.signal.aborted, false);
+  assert.equal(created.paramsCache.method, "", "paramsCache is there before the request is opened");
+  assert.equal(created.isReadFromCache, false, "nothing is read from a cache");
+
+  // _JS_WebRequest_Send: openAndSend taken off the request and called bare, with the body a view of the engine's heap.
+  const heap = new Uint8Array([9, 9, 1, 2, 3, 9]);
+  const fetchImpl = created.openAndSend;
+  const sent = fetchImpl("https://config.example.com/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: heap.subarray(2, 5), signal: created.signal });
+  heap.set([7, 7, 7], 2);
+  assert.equal(calls.length, 1, "one request");
+  const { options } = calls[0];
+  assert.equal(options.url, "https://config.example.com/config");
+  assert.equal(options.method, "POST");
+  assert.deepEqual(options.header, { "Content-Type": "application/json" });
+  assert.ok(options.data instanceof ArrayBuffer, "the body, as an ArrayBuffer");
+  assert.deepEqual([...new Uint8Array(options.data)], [1, 2, 3], "the view's bytes alone, copied as it was sent");
+  assert.equal(options.responseType, "arraybuffer", "the engine wants the body's bytes");
+  assert.notEqual(options.dataType, "json", "and nothing parsed");
+  assert.deepEqual(created.paramsCache, { method: "POST", url: "https://config.example.com/config" });
+  options.success({ statusCode: 200, header: { "Content-Type": "text/plain", "X-Extra": "1" }, data: new Uint8Array([5, 6]).buffer });
+  const response = await sent;
+  assert.equal(response.status, 200);
+  assert.equal(response.url, "https://config.example.com/config");
+  assert.deepEqual([...response.parsedBody], [5, 6], "parsedBody, the body's bytes");
+  assert.deepEqual([...response.headers.entries()], [["content-type", "text/plain"], ["x-extra", "1"]], "headers, as the framework reads them");
+  assert.equal(response.originXHR, created);
+  assert.equal(created.getResponseHeader("content-type"), "text/plain");
+
+  // A request that fails: the promise rejects with the platform's message, which the framework hands the engine.
+  const failing = new Request();
+  const failed = failing.openAndSend("https://blocked.example.com/", { method: "GET", headers: {} });
+  calls[calls.length - 1].options.fail({ errMsg: "request:fail url not in domain list" });
+  await assert.rejects(failed, /request:fail url not in domain list/);
+  assert.equal(failing.signal.aborted, false, "a failure is not an abort");
+  assert.equal(calls[calls.length - 1].options.data, undefined, "a GET sends no body");
+
+  // _JS_WebRequest_Abort (and the framework's own timeout): the fetch rejects at once, the signal says aborted, and the
+  // platform's late report of the abort changes nothing.
+  const aborting = new Request();
+  const events = [];
+  aborting.onabort = () => events.push("abort");
+  aborting.onloadend = () => events.push("loadend");
+  const abortedFetch = aborting.openAndSend("https://slow.example.com/", { method: "GET", headers: {} });
+  const call = calls[calls.length - 1];
+  aborting.abort();
+  await assert.rejects(abortedFetch, /^Error: Aborted\.$/);
+  assert.equal(aborting.signal.aborted, true);
+  assert.equal(call.task.aborted, 1, "the platform's request aborted");
+  call.options.fail({ errMsg: "request:fail abort" });
+  call.options.success({ statusCode: 200, header: {}, data: new ArrayBuffer(1) });
+  assert.deepEqual(events, ["abort", "loadend"], "one abort, one end");
+  aborting.abort();
+  assert.equal(call.task.aborted, 1, "a second abort does nothing");
+
+  // A platform timeout.
+  const slow = new Request();
+  const timedOut = [];
+  slow.ontimeout = () => timedOut.push(true);
+  const slowFetch = slow.openAndSend("https://slow.example.com/", { method: "GET", headers: {}, timeout: 5000 });
+  assert.equal(calls[calls.length - 1].options.timeout, 5000);
+  calls[calls.length - 1].options.fail({ errMsg: "request:fail timeout" });
+  await assert.rejects(slowFetch, /Connection timed out\./);
+  assert.deepEqual(timedOut, [true]);
+
+  // As an XMLHttpRequest (an asset bundle, a retry): open, responseType, send, onload with status and response.
+  const xhr = new Request();
+  let loaded = null;
+  xhr.open("get", "https://cdn.example.com/a.bundle", true);
+  xhr.responseType = "arraybuffer";
+  xhr.onload = function () { loaded = [this.status, [...new Uint8Array(this.response)], this.readyState]; };
+  xhr.send();
+  assert.equal(calls[calls.length - 1].options.method, "GET");
+  calls[calls.length - 1].options.success({ statusCode: 404, header: {}, data: new Uint8Array([1]).buffer });
+  assert.deepEqual(loaded, [404, [1], 4], "a 404 loads, as an XMLHttpRequest's does");
+  let errored = null;
+  const lost = new Request();
+  lost.onerror = (message) => { errored = message; };
+  lost.open("GET", "https://cdn.example.com/b.bundle");
+  lost.send();
+  calls[calls.length - 1].options.fail({ errMsg: "request:fail net::ERR_CONNECTION_REFUSED" });
+  assert.equal(errored, "request:fail net::ERR_CONNECTION_REFUSED", "onerror has the platform's errMsg, as the weapp-adapter's XMLHttpRequest gives it");
+  const text = new Request();
+  text.open("GET", "https://cdn.example.com/c.json");
+  text.send();
+  assert.equal(calls[calls.length - 1].options.responseType, "text");
+  calls[calls.length - 1].options.success({ statusCode: 200, header: {}, data: "{\"a\":1}" });
+  assert.equal(text.responseText, "{\"a\":1}", "text is the text, not parsed");
+  assert.throws(() => new Request().send(), /must be OPENED/);
 }
 
 delete globalThis.WXWebAssembly;
