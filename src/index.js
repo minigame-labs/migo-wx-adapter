@@ -111,7 +111,8 @@ function hideWebAudio(global) {
 }
 
 // The platform's wasm global. Its `instantiate` takes the path of a .wasm file in the game's
-// package -- not bytes, not a URL -- and its other members are WebAssembly's own. Without it a
+// package -- not bytes, not a URL -- and so does its `Instance`, which has the instance when it
+// returns; its other members are WebAssembly's own. Without it a
 // game built for the platform that loads wasm this way stops on a ReferenceError: a Cocos Creator
 // 3.8 mini-game build stopped there, before its first scene.
 //
@@ -152,6 +153,21 @@ function publishWXWebAssembly(migo) {
         });
       }).then((bytes) => W.instantiate(bytes, imports));
     },
+    writable: true, enumerable: false, configurable: true,
+  });
+  Object.defineProperty(wxwasm, "Instance", {
+    // `new` answers the engine's own Instance, whatever it was given: `instanceof` holds on both.
+    value: new Proxy(W.Instance, {
+      construct(Instance, [source, imports], newTarget) {
+        let module = source;
+        if (typeof source === "string") {
+          const files = migo.getFileSystemManager();
+          module = new W.Module(source.endsWith(".br")
+            ? files.readCompressedFileSync({ filePath: source, compressionAlgorithm: "br" }) : files.readFileSync(source));
+        }
+        return Reflect.construct(Instance, [module, imports], newTarget);
+      },
+    }),
     writable: true, enumerable: false, configurable: true,
   });
   Object.defineProperty(globalThis, "WXWebAssembly", {

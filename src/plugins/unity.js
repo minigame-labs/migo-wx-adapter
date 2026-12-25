@@ -15,12 +15,17 @@
 //     request class its web requests are made with (unityCacheRequestClass).
 //   - `GameGlobal.Module`, the engine's module, which the SDK calls into (SendMessage), and the same module as
 //     `GameGlobal.unityNamespace.Module`, where the SDK's audio reads it (a clip's bytes from its heap, its callbacks).
+//   - `manager.gameInstance.Module`, the same module, where the SDK's video, open data domain and adverts read it and
+//     where the code splitter puts the first part's exports.
+//   - A game whose code was split (`preInstantiateWasm` and the rest on unityNamespace): see `_instantiateSplit`.
 //   - What the framework and the SDK call on the manager: `Logger`, `TimeLogger`, `reporter`, `fs`, `isVisible`,
 //     `getCachePath`, `PLUGIN_CACHE_PATH` (made when the manager is), `hideLoadingPage`, `font`, and the rest below.
 //
-// What the platform's plugin adds for its own product -- a launch cover with a progress bar, a download cache, launch
-// reports to its analytics -- is not here: the launch events still fire, nothing is cached that is not asked for, and
-// reports go nowhere.
+// What the game downloads from its CDN is kept in its user data (unity-cache.js). What the platform's plugin adds for its
+// own product -- a launch cover with a progress bar, launch reports to its analytics -- is not here: the launch events
+// still fire, and reports go nowhere.
+
+import { createFileCache } from "./unity-cache.js";
 
 const LAUNCH = { launchPlugin: 0, loadWasm: 1, compileWasm: 2, loadAssets: 3, readAssets: 5, prepareGame: 6 };
 const DATA_MAGICS = ["TuanjieWebData1.0\0", "UnityWebData1.0\0"];
@@ -127,9 +132,11 @@ function download(wx, url) {
 //   - as an XMLHttpRequest (`open`, `send`, `responseType`, `onload`, `status`, `response`; `onerror`, `ontimeout`,
 //     `onabort`), for an asset bundle and a retry, reading `isReadFromCache` and handing it an `onsave`.
 //
-// The platform's class keeps a download cache; this one keeps none, so nothing is read from a cache and nothing is
-// saved (no `onsave`). A request is wx.request, its body copied as it is sent: the engine's heap may move after.
-export function unityCacheRequestClass(wx) {
+// A GET for bytes the cache keeps (unity-cache.js) is answered from its file when there is one (`isReadFromCache`), and
+// is saved to it when there is not; `onsave` hears the file's path once it is there -- the SDK's audio plays that file,
+// and the framework's bundle file system lets go of the bytes -- and `onsavefail` that it will not be. Any other
+// request is wx.request, its body copied as it is sent: the engine's heap may move after.
+export function unityCacheRequestClass(wx, cache) {
   const OPENED = 1, DONE = 4;
   class UnityCacheXMLHttpRequest {
     constructor() {
@@ -143,7 +150,7 @@ export function unityCacheRequestClass(wx) {
       this.timeout = 0;
       this.withCredentials = false;
       this.upload = {};
-      for (const type of ["readystatechange", "loadstart", "progress", "load", "error", "timeout", "abort", "loadend", "save"]) {
+      for (const type of ["readystatechange", "loadstart", "progress", "load", "error", "timeout", "abort", "loadend", "save", "savefail"]) {
         this[`on${type}`] = null;
       }
       this.isReadFromCache = false;
@@ -151,6 +158,7 @@ export function unityCacheRequestClass(wx) {
       this.postData = undefined;
       this.signal = { aborted: false };
       this._headers = {};
+      this._keep = false;
       this._responseHeaders = {};
       this._task = null;
       this._pending = null;
@@ -170,7 +178,11 @@ export function unityCacheRequestClass(wx) {
       this._state(OPENED);
     }
 
-    setRequestHeader(name, value) { this._headers[String(name)] = String(value); }
+    setRequestHeader(name, value) {
+      // The SDK's word to the cache, not to the server: this file is not to be removed to make room.
+      if (String(name).toLowerCase() === "wechatminigame-skipclean") this._keep = String(value) !== "0";
+      else this._headers[String(name)] = String(value);
+    }
     getResponseHeader(name) {
       const want = String(name).toLowerCase();
       const key = Object.keys(this._responseHeaders).find((k) => k.toLowerCase() === want);
@@ -184,6 +196,33 @@ export function unityCacheRequestClass(wx) {
     send(body) {
       if (this.readyState !== OPENED) throw new Error("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.");
       this.postData = body;
+      this.isReadFromCache = false;
+      this._dispatch("loadstart");
+      const { method, url } = this.paramsCache;
+      const kept = cache && method === "GET" && this.responseType === "arraybuffer" && cache.cacheable(url);
+      const file = kept ? cache.getCachePath(url) : "";
+      if (!file) {
+        this._request(body, kept);
+        return;
+      }
+      this.isReadFromCache = true;
+      this._task = { abort() {} };
+      cache.read(file).then((bytes) => {
+        this._loaded({ statusCode: 200, header: {}, data: bytes });
+        this._saved(file);
+      }, () => {
+        if (this._done) return;
+        this.isReadFromCache = false;
+        this._request(body, kept);
+      });
+    }
+
+    // Told in a task of its own: the framework sets `onsave` in its answer to the response.
+    _saved(file, error) {
+      setTimeout(() => { if (!this.signal.aborted) this._dispatch(error ? "savefail" : "save", error || file); }, 0);
+    }
+
+    _request(body, kept) {
       let data = body;
       if (ArrayBuffer.isView(body)) data = body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength);
       else if (body instanceof ArrayBuffer) data = body.slice(0);
@@ -194,12 +233,20 @@ export function unityCacheRequestClass(wx) {
         header: { ...this._headers },
         responseType: binary ? "arraybuffer" : "text",
         dataType: "text",
-        success: (res) => this._loaded(res),
+        success: (res) => {
+          this._loaded(res);
+          if (!kept) return;
+          if (!(this.status >= 200 && this.status < 300) || !this.response.byteLength) {
+            this._saved("", new Error(`HTTP ${this.status}, ${this.response.byteLength} bytes`));
+            return;
+          }
+          cache.save(cache.pathOf(this.paramsCache.url), this.response, this._keep)
+            .then((file) => this._saved(file), (error) => this._saved("", error));
+        },
         fail: (err) => this._failed(err),
       };
       if (data !== undefined && data !== null) options.data = data;
       if (this.timeout > 0) options.timeout = this.timeout;
-      this._dispatch("loadstart");
       this._task = wx.request(options);
     }
 
@@ -376,6 +423,12 @@ export function persistentFileSystem(FS, fs, root) {
   });
 }
 
+// DATA_CDN as the package expects it: a prefix that ends its directory, or nothing.
+function directory(url) {
+  const text = String(url || "");
+  return text && !text.endsWith("/") ? `${text}/` : text;
+}
+
 export function createUnityPlugin(options) {
   const env = (options && options.customEnv) || {};
   const wx = env.wx || globalThis.wx;
@@ -384,16 +437,23 @@ export function createUnityPlugin(options) {
   class UnityManager {
     constructor(config) {
       this.config = config;
-      this.gameInstance = null;
+      this.gameInstance = { Module: null };
+      this.mainCalled = false;
       this.Module = null;
       this.onLogError = null;
       this.assetPath = `${String(config.DATA_CDN || "").replace(/\/$/, "")}/Assets`;
       this.isVisible = true;
       if (typeof wx.onShow === "function") wx.onShow(() => { this.isVisible = true; });
       if (typeof wx.onHide === "function") wx.onHide(() => { this.isVisible = false; });
-      this.fs = wx.getFileSystemManager();
+      this._files = wx.getFileSystemManager();
       this.PLUGIN_CACHE_PATH = `${wx.env.USER_DATA_PATH}/__GAME_FILE_CACHE`;
-      ensureDirectory(this.fs, this.PLUGIN_CACHE_PATH);
+      ensureDirectory(this._files, this.PLUGIN_CACHE_PATH);
+      // The cache's calls are the manager's and its `fs`'s both: the framework and the SDK use either.
+      const cache = createFileCache(this._files, this.PLUGIN_CACHE_PATH, env.unityNamespace || globalThis.unityNamespace || {});
+      this.fs = cache;
+      for (const name of ["getCachePath", "cleanCache", "cleanAllCache", "removeFile", "writeFile", "addFileInfo", "modifyFileInfo", "removeFileInfo"]) {
+        this[name] = cache[name];
+      }
       const timers = new Map();
       const timeStart = (label) => { timers.set(label, Date.now()); };
       const timeEnd = (label) => {
@@ -419,6 +479,7 @@ export function createUnityPlugin(options) {
           if (typeof fail === "function") fail({ errMsg: "getCommonFont:fail no common font is offered" });
           if (typeof complete === "function") complete();
         },
+        reportGetFontCost() {},
       };
       this._progress = [];
       this._prepared = [];
@@ -427,21 +488,21 @@ export function createUnityPlugin(options) {
       this._preloadList = [];
       this._concurrent = 0;
       this._started = false;
+      this._split = false;
+      this._secondPart = null;
     }
 
     onLaunchProgress(callback) { if (typeof callback === "function") this._progress.push(callback); }
     onModulePrepared(callback) { if (typeof callback === "function") this._prepared.push(callback); }
 
-    // The plugin caches nothing it is not asked to: no file has a cached copy.
-    getCachePath() { return ""; }
-    cleanCache() { return Promise.resolve(); }
-    cleanAllCache() { return Promise.resolve(); }
-    removeFile(path) {
-      return new Promise((resolve) => this.fs.unlink({ filePath: path, complete: () => resolve() }));
-    }
     hideLoadingPage() {}
+    showAbort() {}
     setGameStage() {}
-    setDataCDN(cdn) { this.config.DATA_CDN = cdn; }
+    setDataCDN(cdn) {
+      this.config.DATA_CDN = cdn;
+      this.assetPath = `${String(cdn || "").replace(/\/$/, "")}/Assets`;
+      (env.unityNamespace || globalThis.unityNamespace).DATA_CDN = directory(cdn);
+    }
     setPreloadList(list) { this._preloadList = Array.isArray(list) ? list.slice() : []; }
     setConcurrent(count) { this._concurrent = count | 0; }
     reportGameSceneError() {}
@@ -449,6 +510,18 @@ export function createUnityPlugin(options) {
     writeLog(...args) { console.log(...args); }
     writeWarn(...args) { console.warn(...args); }
     printErr(...args) { console.error(...args); }
+    // What a split game's own code tells the plugin as it loads its second part. The platform's plugin reports it to the
+    // splitter's tool, which decides by it what the first part should hold.
+    beforeLoadSubWasm() {}
+    subWasmDownloaded() { if (this._secondPart) this._secondPart.resolve(); }
+    subWasmDownloadError(error) {
+      if (this._secondPart) this._secondPart.reject(new Error(`UnityPlugin: the subpackage wasmcode1: ${error && error.errMsg}`));
+    }
+    subWasmCompiled() {}
+    reportWaitTime() {}
+    reportCalledFuncs() {}
+    startFetchJsCode() {}
+    reportInvokeWasmFuncInfo() {}
     // A video drawn by the platform's own view (iOS): none here, so the SDK plays it as an ordinary video.
     createWKVideo() { return null; }
 
@@ -461,7 +534,7 @@ export function createUnityPlugin(options) {
           runTimeMs: now - this._launchedAt,
           loadDataPackageFromSubpackage: !!this.config.loadDataPackageFromSubpackage,
           isVisible: this.isVisible,
-          useCodeSplit: false,
+          useCodeSplit: this._split,
           isHighPerformance: false,
           needDownloadDataPackage: !this.config.loadDataPackageFromSubpackage,
         },
@@ -484,11 +557,32 @@ export function createUnityPlugin(options) {
       const file = `${c.DATA_FILE_MD5}.${c.GAME_NAME}.data.unityweb.bin`;
       if (c.loadDataPackageFromSubpackage) {
         return loadSubpackage(wx, "data-package")
-          .then(() => readPackageFile(this.fs, `data-package/${file}${c.compressDataPackage ? ".br" : ".txt"}`));
+          .then(() => readPackageFile(this._files, `data-package/${file}${c.compressDataPackage ? ".br" : ".txt"}`));
       }
       const ns = env.unityNamespace || globalThis.unityNamespace || {};
       const cdn = String(c.DATA_CDN || "").replace(/\/$/, "");
       return download(wx, `${cdn}/${ns.dataFileSubPrefix || ""}${file}`);
+    }
+
+    // A game whose code was split (`unityNamespace.useWasmCodeSplit`). The platform's tool cuts a game's WebAssembly in two -- what a launch needs in the
+    // `wasmcode` subpackage, the rest in `wasmcode1` -- and puts the code that joins them in the game's package, on
+    // unityNamespace. The plugin's part is to call it around the first part's instantiation:
+    //
+    //   - `preInstantiateWasm(_, imports)` adds what the parts import from each other (`asm2wasm`, `primary`, `wasm_split`);
+    //   - `postInstantiateWasm(imports, result, receive)` hands the first part's exports to the second, and `receive` the
+    //     instance once the engine may start;
+    //   - `compileSubWasm()` fetches the second part, telling the manager when it has (`subWasmDownloaded`).
+    //
+    // When the first part calls a function it does not have, that code loads the second. On Android it does so where it
+    // stands, inside the call, with `new WXWebAssembly.Instance(path)` -- after a wait for the subpackage that holds the
+    // thread (`loadSubpackage`'s `waiterMode`), if it is not there yet, which no engine here can do. So the second part is
+    // fetched before the engine starts, and is only ever compiled inside a call.
+    _instantiateSplit(ns, path, imports, receive) {
+      const secondPart = new Promise((resolve, reject) => { this._secondPart = { resolve, reject }; });
+      ns.compileSubWasm();
+      ns.preInstantiateWasm(path, imports);
+      return Promise.all([globalThis.WXWebAssembly.instantiate(path, imports), secondPart])
+        .then(([result]) => ns.postInstantiateWasm(imports, result, receive));
     }
 
     startGame() {
@@ -500,10 +594,21 @@ export function createUnityPlugin(options) {
         this._error(new Error("UnityPlugin: unityNamespace.UnityModule, the engine's factory, is not there"));
         return;
       }
+      this._split = !!ns.useWasmCodeSplit;
+      // The build's configuration, where the rest of the package reads it: game.js makes the SDK's audio its URLs of
+      // DATA_CDN, the framework knows its bundles by it, and a splitter's code finds the build's files.
+      const names = { eventLog: this.Logger.eventLog, DATA_CDN: directory(c.DATA_CDN) };
+      for (const key of ["DATA_FILE_MD5", "CODE_FILE_MD5", "GAME_NAME", "APPID", "DATA_FILE_SIZE", "OPT_DATA_FILE_SIZE", "useOffscreenCanvas", "PROFILER_UPLOAD_URL"]) {
+        names[key] = c[key];
+      }
+      const name = (namespace) => {
+        for (const key of Object.keys(names)) if (namespace[key] === undefined) namespace[key] = names[key];
+      };
+      name(ns);
       this._emit(LAUNCH.launchPlugin);
       const UnityLoader = Object.assign(ns.UnityLoader || {}, {
         SystemInfo: systemInfo(wx, c),
-        UnityCache: { XMLHttpRequest: unityCacheRequestClass(wx) },
+        UnityCache: { XMLHttpRequest: unityCacheRequestClass(wx, this.fs) },
       });
       ns.UnityLoader = UnityLoader;
       globalThis.UnityLoader = UnityLoader;
@@ -520,6 +625,18 @@ export function createUnityPlugin(options) {
       // The engine names its canvas by id for its input and its CSS selector (jsCanvasSelector): a mini-game canvas has
       // none of its own.
       if (canvas && !canvas.id) canvas.id = "canvas";
+      const persistentDirectory = () => persistentFileSystem(ns.FS, this._files, `${wx.env.USER_DATA_PATH}/__UNITY_IDBFS`);
+      const mountPersistent = (type) => {
+        const FS = ns.FS;
+        FS.mkdir("/idbfs");
+        const node = FS.mount(type, { autoPersist: !!Module.autoSyncPersistentDataPath }, "/idbfs");
+        Module.addRunDependency("JS_FileSystem_Mount");
+        FS.syncfs(true, (error) => {
+          if (error) manager._error(error);
+          Module.removeRunDependency("JS_FileSystem_Mount");
+        });
+        return node;
+      };
       const Module = {
         canvas,
         IsWxGame: true,
@@ -534,22 +651,23 @@ export function createUnityPlugin(options) {
         instantiateWasm(imports, receive) {
           manager._emit(LAUNCH.loadWasm);
           wasmcode
-            .then(() => globalThis.WXWebAssembly.instantiate(codePath, imports))
-            .then((result) => receive(result.instance, result.module))
+            .then(() => (manager._split ? manager._instantiateSplit(ns, codePath, imports, receive)
+              : globalThis.WXWebAssembly.instantiate(codePath, imports).then((result) => receive(result.instance, result.module))))
             .catch((error) => manager._error(error));
           return {};
         },
+        calledMainCb() { manager.mainCalled = true; },
         wasmInstantiated() { manager._emit(LAUNCH.compileWasm); },
-        // /idbfs on the game's user data rather than IndexedDB (persistentFileSystem).
-        tuanjieFileSystemInit() {
-          const FS = ns.FS;
-          FS.mkdir("/idbfs");
-          FS.mount(persistentFileSystem(FS, manager.fs, `${wx.env.USER_DATA_PATH}/__UNITY_IDBFS`), {}, "/idbfs");
-          Module.addRunDependency("JS_FileSystem_Mount");
-          FS.syncfs(true, (error) => {
-            if (error) manager._error(error);
-            Module.removeRunDependency("JS_FileSystem_Mount");
-          });
+        // /idbfs on the game's user data rather than IndexedDB (persistentFileSystem). Tuanjie's framework and Unity's
+        // each have a hook of their own to mount it.
+        tuanjieFileSystemInit() { mountPersistent(persistentDirectory()); },
+        unityFileSystemInit() {
+          // Unity's writes it back through IDBFS itself, whenever the engine asks or -- with autoSyncPersistentDataPath --
+          // a file changes, to the mount it kept, and only if it was told there is an IndexedDB. So it stays IDBFS, with
+          // the user data for its database.
+          const own = persistentDirectory();
+          Module.indexedDB = true;
+          Module.__unityIdbfsMount = mountPersistent(ns.IDBFS ? Object.assign(ns.IDBFS, { syncfs: own.syncfs }) : own);
         },
         preRun: [() => {
           // The data package's files, where the engine reads them: the root of its file system.
@@ -561,13 +679,13 @@ export function createUnityPlugin(options) {
           }
           files = null;
           manager._emit(LAUNCH.readAssets);
-          manager.gameInstance = Module;
           for (const callback of manager._prepared) {
             try { callback(Module); } catch (error) { manager._error(error); }
           }
         }],
       };
       this.Module = Module;
+      this.gameInstance.Module = Module;
       // The engine starts once its code's subpackage is there, after startGame has returned: game.js publishes the
       // manager as GameGlobal.manager only then, and the engine calls it from its first line.
       const data = this._dataPackage();
@@ -580,7 +698,10 @@ export function createUnityPlugin(options) {
           const global = globalThis.GameGlobal || globalThis;
           global.Module = Module;
           ns.Module = Module;
-          if (global.unityNamespace && global.unityNamespace !== ns) global.unityNamespace.Module = Module;
+          if (global.unityNamespace && global.unityNamespace !== ns) {
+            global.unityNamespace.Module = Module;
+            name(global.unityNamespace);
+          }
           const ready = ns.UnityModule(Module);
           data
             .then((buffer) => {

@@ -6,6 +6,7 @@
 
 import assert from "node:assert/strict";
 import { installRequirePlugin, registerPluginProvider } from "../src/require-plugin.js";
+import { createFileCache } from "../src/plugins/unity-cache.js";
 import { createUnityPlugin, parseDataPackage, persistentFileSystem, unityCacheRequestClass } from "../src/plugins/unity.js";
 
 const encoder = new TextEncoder();
@@ -26,7 +27,7 @@ function fakeFileSystem(files = {}) {
     accessSync(path) { if (!store.has(path) && !dirs.has(path)) throw missing("accessSync", path); },
     statSync(path) {
       if (!store.has(path) && !dirs.has(path)) throw missing("statSync", path);
-      return { isDirectory: () => dirs.has(path), isFile: () => store.has(path) };
+      return { isDirectory: () => dirs.has(path), isFile: () => store.has(path), size: store.has(path) ? asBuffer(store.get(path)).byteLength : 0, lastModifiedTime: 1 };
     },
     mkdirSync(path, recursive) { if (!recursive && !dirs.has(parent(path))) throw missing("mkdirSync", path); addDirs(path); fs.made.push(path); },
     readdirSync(dir) {
@@ -51,6 +52,15 @@ function fakeFileSystem(files = {}) {
       queueMicrotask(() => (store.has(filePath) ? success({ data: asBuffer(store.get(filePath)).slice(0) }) : fail(missing("readFile", filePath))));
     },
     readCompressedFile({ filePath, fail }) { queueMicrotask(() => fail(missing("readCompressedFile", filePath))); },
+    writeFile({ filePath, data, success, fail }) {
+      queueMicrotask(() => { try { fs.writeFileSync(filePath, data); } catch (error) { fail(error); return; } success(); });
+    },
+    rename({ oldPath, newPath, success, fail }) {
+      queueMicrotask(() => {
+        if (!store.has(oldPath)) { fail(missing("rename", oldPath)); return; }
+        store.set(newPath, store.get(oldPath)); store.delete(oldPath); success();
+      });
+    },
     unlink({ filePath, complete }) { store.delete(filePath); queueMicrotask(() => complete && complete()); },
   };
   return fs;
@@ -238,7 +248,7 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
 // =====================================================================================================================
 // UnityPlugin's manager: the start-up, against a fake of the export's framework
 {
-  const CONFIG = { DATA_FILE_MD5: "d00d", CODE_FILE_MD5: "c0de", GAME_NAME: "webgl", DATA_CDN: "", loadDataPackageFromSubpackage: true, compressDataPackage: false };
+  const CONFIG = { DATA_FILE_MD5: "d00d", CODE_FILE_MD5: "c0de", GAME_NAME: "webgl", DATA_CDN: "https://cdn.example.com/game", loadDataPackageFromSubpackage: true, compressDataPackage: false };
   const dataPath = "data-package/d00d.webgl.data.unityweb.bin.txt";
   const codePath = "wasmcode/c0de.webgl.wasm.code.unityweb.wasm.br";
 
@@ -336,8 +346,16 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   ], "the data package's files written where the engine reads them");
   assert.equal(prepared.length, 1, "onModulePrepared called with the module");
   const Module = prepared[0];
-  assert.equal(manager.gameInstance, Module);
+  assert.equal(manager.gameInstance.Module, Module, "gameInstance.Module, where the SDK's video, adverts and open data domain read it");
+  assert.equal(manager.mainCalled, false);
+  Module.calledMainCb();
+  assert.equal(manager.mainCalled, true, "the manager says once the engine's main has been called");
   assert.equal(globalThis.GameGlobal.Module, Module, "GameGlobal.Module, which the SDK calls SendMessage on");
+  assert.equal(t.ns.CODE_FILE_MD5, "c0de", "the build's configuration on the namespace, where the SDK and the framework read it");
+  assert.equal(t.ns.DATA_CDN, "https://cdn.example.com/game/", "DATA_CDN as the prefix of a directory: game.js makes the SDK's audio its URLs of it");
+  manager.setDataCDN("https://other.example.com");
+  assert.equal(manager.assetPath, "https://other.example.com/Assets");
+  assert.equal(t.ns.DATA_CDN, "https://other.example.com/");
   assert.equal(t.ns.Module, Module, "unityNamespace.Module, where the SDK's audio reads a clip from the heap");
   assert.equal(sdkNamespace.Module, Module, "on GameGlobal.unityNamespace too, the object the SDK's audio reads, when it is another");
   assert.equal(Module.canvas, t.canvas);
@@ -351,6 +369,100 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   assert.deepEqual([...new Set(events)].sort((a, b) => a - b), [0, 1, 2, 3, 5, 6], "every launch stage reported");
   assert.equal(events[0], 0, "the plugin's launch first");
   assert.equal(events[events.length - 1], 6, "the game prepared last");
+
+  assert.equal(manager.fs.accessSync("wxfile://usr/__GAME_FILE_CACHE/none"), false, "the manager's fs is the cache, whose accessSync answers");
+  // The SDK's audio: a clip's bytes kept in a file of a directory that is not there yet.
+  await manager.writeFile("wxfile://usr/__GAME_FILE_CACHE/temp-audio/1.mp3", bytes(5, 6).buffer);
+  assert.deepEqual([...new Uint8Array(t.fs.store.get("wxfile://usr/__GAME_FILE_CACHE/temp-audio/1.mp3"))], [5, 6], "writeFile makes the file");
+
+  // A game whose code was split, by what the splitter's code in its package does: it asks for the second part's
+  // subpackage and tells the manager once it is there, adds imports before the first part is instantiated, and needs
+  // the second part on hand -- it may compile it where it stands -- from then on.
+  {
+    const split = setUp();
+    const log = [];
+    let there = false, imported = null;
+    split.wx.loadSubpackage = ({ name, success }) => {
+      split.subpackages.push(name);
+      setTimeout(success, name === "wasmcode1" ? 30 : 0);
+    };
+    Object.assign(split.ns, {
+      useWasmCodeSplit: true,
+      compileSubWasm() {
+        split.ns.eventLog("start");
+        log.push(`wasmcode1/${split.ns.CODE_FILE_MD5}.${split.ns.GAME_NAME}`);
+        split.wx.loadSubpackage({ name: "wasmcode1", success() { globalThis.GameGlobal.manager.subWasmDownloaded(1); there = true; } });
+        return new Promise(() => {});
+      },
+      preInstantiateWasm(_, imports) { log.push(`pre ${split.instantiated.length}`); imports.asm2wasm = {}; imported = imports; },
+      postInstantiateWasm(imports, result, receive) {
+        log.push(`post ${there} ${imports === imported} ${globalThis.GameGlobal.manager.gameInstance.Module === split.ns.Module}`);
+        receive(result.instance, result.module);
+      },
+    });
+    const splitManager = new split.UnityManager({ ...CONFIG });
+    const launch = [];
+    splitManager.onLaunchProgress((event) => launch.push(event.data.useCodeSplit));
+    globalThis.GameGlobal.manager = splitManager;
+    splitManager.startGame();
+    for (let i = 0; i < 100 && !split.seen.ran; i++) await tick();
+    assert.deepEqual(log, ["wasmcode1/c0de.webgl", "pre 0", "post true true true"],
+      "the second part fetched, the imports completed before the first part is instantiated, and the parts joined once both are there");
+    assert.deepEqual(split.instantiated, [[codePath, { env: "imports", asm2wasm: {} }]]);
+    assert.deepEqual(split.seen.received, ["instance", "module"], "the instance handed on by the splitter's code");
+    assert.deepEqual([...new Set(launch)], [true], "and the launch events say so");
+
+    // Its second part cannot be had: the game hears of it.
+    const cut = setUp();
+    cut.wx.loadSubpackage = ({ success }) => setTimeout(success, 0);
+    Object.assign(cut.ns, {
+      useWasmCodeSplit: true, preInstantiateWasm() {}, postInstantiateWasm() { assert.fail("joined without its second part"); },
+      compileSubWasm() { setTimeout(() => globalThis.GameGlobal.manager.subWasmDownloadError({ errMsg: "loadSubpackage:fail gone" }), 0); },
+    });
+    const cutManager = new cut.UnityManager({ ...CONFIG });
+    const told = [];
+    cutManager.onLogError = (error) => told.push(String(error));
+    globalThis.GameGlobal.manager = cutManager;
+    const loud = console.error;
+    console.error = () => {};
+    try {
+      cutManager.startGame();
+      for (let i = 0; i < 20 && !told.length; i++) await tick();
+    } finally { console.error = loud; }
+    assert.match(told.join(), /the subpackage wasmcode1: loadSubpackage:fail gone/);
+  }
+
+  // Unity's framework (Tuanjie's calls tuanjieFileSystemInit) mounts /idbfs through its own hook, and writes it back
+  // through IDBFS: queuePersist, which the engine's sync reaches only with Module.indexedDB, for the mount it kept.
+  {
+    const unity = setUp();
+    unity.fs.store.set("wxfile://usr/__UNITY_IDBFS/save", bytes(3).buffer);
+    unity.fs.dirs.add("wxfile://usr/__UNITY_IDBFS");
+    const memory = new Map([["/idbfs", null]]);
+    const mounts = [];
+    unity.ns.IDBFS = { mount: "IDBFS.mount", syncfs() { assert.fail("IndexedDB asked for"); } };
+    unity.ns.FS = {
+      filesystems: { MEMFS: {} }, mkdir() {},
+      mount(type, options, mountpoint) { mounts.push([type, options]); this.node = { mount: { type, mountpoint } }; return this.node; },
+      syncfs(populate, callback) { const { mount } = this.node; mount.type.syncfs(mount, populate, callback); },
+      writeFile(path, data) { memory.set(path, data); }, readFile: (path) => memory.get(path),
+      readdir: () => [".", "..", ...[...memory.keys()].filter((p) => p !== "/idbfs").map((p) => p.slice(7))],
+      stat: () => ({ mode: 0 }), isDir: () => false,
+    };
+    globalThis.GameGlobal.manager = new unity.UnityManager({ ...CONFIG });
+    globalThis.GameGlobal.manager.startGame();
+    for (let i = 0; i < 20 && !unity.seen.ran; i++) await tick();
+    const engine = globalThis.GameGlobal.manager.gameInstance.Module;
+    engine.autoSyncPersistentDataPath = true;
+    engine.unityFileSystemInit();
+    assert.deepEqual([...memory.get("/idbfs/save")], [3], "what was saved is there when the engine starts");
+    assert.equal(mounts[0][0], unity.ns.IDBFS, "still IDBFS's mount, which marks changed files");
+    assert.deepEqual(mounts[0][1], { autoPersist: true });
+    assert.equal(engine.indexedDB, true, "the engine's sync goes through");
+    memory.set("/idbfs/save", bytes(4));
+    unity.ns.IDBFS.syncfs(engine.__unityIdbfsMount.mount, false, (error) => assert.equal(error, null));
+    assert.deepEqual([...new Uint8Array(unity.fs.store.get("wxfile://usr/__UNITY_IDBFS/save"))], [4], "and what it saves is written to the user data");
+  }
 
   // A canvas that has an id keeps it.
   const named = setUp();
@@ -387,6 +499,126 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   } finally { console.error = quiet; }
   assert.match(failures.join(), /data-package\/d00d\.webgl\.data\.unityweb\.bin\.txt: readFile:fail no such file/, "the missing data package names itself");
   assert.equal(stuckPrepared.length, 0);
+}
+
+// =====================================================================================================================
+// The download cache: the game's CDN files, kept in its user data
+{
+  const ROOT = "wxfile://usr/__GAME_FILE_CACHE", CDN = "https://cdn.example.com/game/1.2/";
+  const HASH = (digit) => String(digit).repeat(32);
+  const namespace = (over = {}) => ({
+    DATA_CDN: CDN, bundleHashLength: 32, maxStorage: 1, releaseMemorySize: 200 * 1024, needCacheTextures: true, texturesPath: "Assets/Textures",
+    isCacheableFile: (path) => path.includes("StreamingAssets") && !path.includes("json"), ...over,
+  });
+  const make = (over) => {
+    const files = fakeFileSystem({});
+    files.dirs.add("wxfile://usr");
+    files.dirs.add(ROOT);
+    return { files, cache: createFileCache(files, ROOT, namespace(over)) };
+  };
+  const kb = (n) => new ArrayBuffer(n * 1024);
+
+  // Where a URL's file is, as the framework's bundle file system works it out for itself.
+  const { files, cache } = make();
+  assert.equal(cache.pathOf(`${CDN}StreamingAssets/a b.bundle?v=1`), `${ROOT}/StreamingAssets/a%20b.bundle`);
+  assert.equal(cache.pathOf("https://elsewhere.example.com/x.bundle"), "", "another server's files are not kept");
+  assert.equal(cache.pathOf(`${CDN}../../save`), "", "nor what would leave the cache's directory");
+  assert.equal(createFileCache(files, ROOT, namespace({ DATA_CDN: "" })).pathOf("StreamingAssets/x"), "", "nor anything without a CDN");
+  assert.equal(cache.cacheable(`${CDN}StreamingAssets/x.bundle`), true, "isCacheableFile says what is kept");
+  assert.equal(cache.cacheable(`${CDN}StreamingAssets/x.json`), false);
+  assert.equal(cache.cacheable(`${CDN}Assets/Textures/png/1.png`), true, "and texturesPath, for textures");
+  assert.equal(createFileCache(files, ROOT, namespace({ needCacheTextures: false })).cacheable(`${CDN}Assets/Textures/png/1.png`), false);
+
+  const url = `${CDN}StreamingAssets/aa/ui_${HASH(1)}.bundle`, path = `${ROOT}/StreamingAssets/aa/ui_${HASH(1)}.bundle`;
+  assert.equal(cache.getCachePath(url), "", "not there yet");
+  assert.equal(cache.accessSync(path), false);
+  assert.equal(await cache.save(cache.pathOf(url), bytes(1, 2, 3).buffer), path);
+  assert.equal(cache.getCachePath(`${url}?v=2`), path, "a file's path, by its URL without the query");
+  assert.equal(cache.accessSync(path), true, "accessSync answers whether it is there, by path");
+  assert.equal(cache.accessSync(url), true, "or URL");
+  assert.deepEqual([...new Uint8Array(await cache.read(path))], [1, 2, 3]);
+  assert.deepEqual([...files.store.keys()], [path], "under its own name only, whole");
+
+  // A new version takes the place of the old; another file, and a name with no version, do not.
+  await cache.save(`${ROOT}/StreamingAssets/aa/map_${HASH(1)}.bundle`, kb(1));
+  await cache.save(`${ROOT}/StreamingAssets/aa/ui_${HASH(2)}.bundle`, kb(1));
+  assert.deepEqual([...files.store.keys()].map((p) => p.slice(p.lastIndexOf("/") + 1)).sort(), [`map_${HASH(1)}.bundle`, `ui_${HASH(2)}.bundle`]);
+
+  // Full: the least recently used make room, releaseMemorySize more than is needed, and what is kept stays.
+  const full = make({ isErasableFile: ({ relativePath }) => !relativePath.startsWith("/__GAME_FILE_CACHE/loaded") });
+  full.files.store.set(`${ROOT}/earlier`, kb(100));
+  await full.cache.save(`${ROOT}/kept`, kb(100), true);
+  for (const name of ["loaded", "a", "b", "c", "d"]) await full.cache.save(`${ROOT}/${name}`, kb(150));
+  full.cache.getCachePath(`${ROOT}/a`);
+  await full.cache.save(`${ROOT}/e`, kb(150));
+  const left = () => [...full.files.store.keys()].map((p) => p.slice(ROOT.length + 1)).sort();
+  assert.deepEqual(left(), ["a", "d", "e", "kept", "loaded"],
+    "an earlier launch's went first, then b and c: a was used since, and two are not to be removed");
+  assert.equal(await full.cache.cleanCache(1024), true);
+  assert.deepEqual(left(), ["a", "e", "kept", "loaded"], "cleanCache removes at least so many bytes");
+  assert.equal(await full.cache.cleanCache(1024 * 1024), false, "and says when it could not");
+  assert.equal(await full.cache.removeFile(`${ROOT}/kept`), true);
+  assert.deepEqual(left(), ["loaded"]);
+  assert.equal(await full.cache.cleanAllCache(), true);
+  assert.deepEqual(left(), []);
+
+  // The game's own files count against the same allowance, and are not the cache's to remove.
+  const shared = make();
+  await shared.cache.save(`${ROOT}/old`, kb(100));
+  shared.cache.addFileInfo({ path: "wxfile://usr/save.dat", size: 900 * 1024, erasable: false });
+  shared.files.store.set("wxfile://usr/save.dat", kb(900));
+  await shared.cache.save(`${ROOT}/new`, kb(100));
+  assert.deepEqual([...shared.files.store.keys()].sort(), [`${ROOT}/new`, "wxfile://usr/save.dat"].sort());
+
+  // The user data is full before the cache is: it makes room and tries again. Another failure removes nothing.
+  const tight = make();
+  await tight.cache.save(`${ROOT}/old`, kb(1));
+  const { writeFile } = tight.files;
+  tight.files.writeFile = (options) => (tight.files.store.has(`${ROOT}/old`)
+    ? options.fail({ errMsg: "writeFile:fail the maximum size of the file storage limit is exceeded" }) : writeFile(options));
+  assert.equal(await tight.cache.save(`${ROOT}/new`, kb(1)), `${ROOT}/new`);
+  tight.files.writeFile = ({ fail }) => fail({ errMsg: "writeFile:fail permission denied" });
+  await assert.rejects(tight.cache.save(`${ROOT}/more`, kb(1)), /permission denied/);
+  assert.equal(tight.files.store.has(`${ROOT}/new`), true);
+
+  // The request class: downloaded and saved, then read from the file.
+  const calls = [];
+  const wx = { request: (options) => { calls.push(options); return { abort() {} }; } };
+  const web = make();
+  const Request = unityCacheRequestClass(wx, web.cache);
+  const get = (address, answer) => new Promise((resolve) => {
+    const request = new Request(), heard = [];
+    request.open("GET", address, true);
+    request.responseType = "arraybuffer";
+    request.setRequestHeader("wechatminigame-skipclean", "1");
+    request.onload = () => heard.push(["load", request.isReadFromCache, [...new Uint8Array(request.response)]]);
+    request.onsave = (file) => { heard.push(["save", file]); resolve(heard); };
+    request.onsavefail = () => { heard.push(["savefail"]); resolve(heard); };
+    const before = calls.length;
+    request.send(null);
+    if (calls.length > before) calls[before].success(answer);
+  });
+  const answer = { statusCode: 200, header: {}, data: bytes(7, 8).buffer };
+  assert.deepEqual(await get(url, answer), [["load", false, [7, 8]], ["save", path]], "downloaded, and onsave told of its file");
+  assert.equal("wechatminigame-skipclean" in calls[0].header, false, "the cache's header is not the server's");
+  assert.deepEqual(await get(url, answer), [["load", true, [7, 8]], ["save", path]], "the next time, from the file");
+  assert.equal(calls.length, 1, "with no request");
+  assert.deepEqual(await get(`${CDN}StreamingAssets/gone.bundle`, { statusCode: 404, header: {}, data: bytes(1).buffer }), [["load", false, [1]], ["savefail"]],
+    "a failure's page is not kept");
+  assert.equal(web.files.store.size, 1);
+  // A cached file that cannot be read is downloaded.
+  const { readFile } = web.files;
+  web.files.readFile = ({ fail }) => { web.files.readFile = readFile; fail({ errMsg: "readFile:fail" }); setTimeout(() => calls[2].success(answer), 0); };
+  assert.deepEqual(await get(url, answer), [["load", false, [7, 8]], ["save", path]]);
+  // What the cache does not keep is asked of the server every time.
+  const plain = new Request();
+  plain.open("GET", `${CDN}StreamingAssets/list.json`, true);
+  plain.responseType = "arraybuffer";
+  plain.onsave = () => assert.fail("saved");
+  plain.send(null);
+  calls[3].success(answer);
+  await tick();
+  assert.equal(web.files.store.size, 1);
 }
 
 // =====================================================================================================================

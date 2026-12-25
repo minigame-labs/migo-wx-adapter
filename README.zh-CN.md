@@ -90,8 +90,10 @@ RuntimeConfig config = new RuntimeConfig.Builder(context)
 `UnityPlugin` 依据导出包、其 framework 与 SDK 对它的要求实现：game.js 创建的 manager（`new UnityManager(config)`、
 `onLaunchProgress`、`onModulePrepared`、`startGame`，以及 framework 与 SDK 在它上面调用的成员）；经 `WXWebAssembly` 从
 `wasmcode` 分包实例化 wasm；从 `data-package` 分包或构建的 CDN 取数据包（`TuanjieWebData1.0` / `UnityWebData1.0`），写入引擎的文件系统；
-引擎的持久目录 `/idbfs`（PlayerPrefs、存档）存在游戏的用户数据目录而不是 IndexedDB；`UnityLoader.SystemInfo`；引擎模块发布为 `GameGlobal.Module` 与 `unityNamespace.Module`（SDK 的音频从后者读）。
-平台自家插件为其产品附加的部分——启动封面、下载缓存、启动上报——这里没有：启动事件照常触发，上报不发往任何地方。migo-conformance
+引擎的持久目录 `/idbfs`（PlayerPrefs、存档）存在游戏的用户数据目录而不是 IndexedDB；`UnityLoader.SystemInfo`；引擎模块发布为 `GameGlobal.Module`、`unityNamespace.Module`（SDK 的音频从后者读）与 `manager.gameInstance.Module`；构建配置写到 namespace 上。
+做过代码分包（`wasmcode1`）的游戏，等两部分都到齐才启动。游戏从 CDN 下载的文件存进它的用户数据目录（`src/plugins/unity-cache.js`），
+规则取自游戏自己的 `unity-namespace.js`（`isCacheableFile`、`maxStorage`、`releaseMemorySize`、`isErasableFile`、`bundleHashLength`）：资源包从那里读，SDK 的音频从那里播。
+平台自家插件为其产品附加的部分——启动封面、启动上报——这里没有：启动事件照常触发，上报不发往任何地方。migo-conformance
 套件用编辑器的小游戏导出构建一个团结关卡，经本适配层在 migo 上运行（`games/tuanjie`，`game-tuanjie-cube-drop-minigame`）。
 
 ## 目录结构
@@ -101,6 +103,7 @@ src/
   index.js          入口 -- 构建并发布 globalThis.wx、WXWebAssembly 与 requirePlugin
   require-plugin.js  requirePlugin 与这里提供的插件的登记表
   plugins/unity.js   UnityPlugin，团结（Unity）小游戏导出的启动
+  plugins/unity-cache.js  它的下载缓存：游戏的 CDN 文件，存在用户数据目录
 scripts/
   build-bundle.mjs   esbuild → dist/migo-wx-adapter.bundle.js（IIFE；供 prelude 注入使用）
 tests/

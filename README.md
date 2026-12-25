@@ -74,7 +74,8 @@ Published beside `wx` where the engine has `WebAssembly`. `WXWebAssembly.instant
 takes the path of a `.wasm` file in the game's package -- not bytes, not a URL -- reads it through
 the engine's file system, and answers as `WebAssembly.instantiate` does. Its other members are
 `WebAssembly`'s own (`Memory`, `Table`, `Global`, `Module`, `Instance`, the error types); the ones
-that take bytes (`compile`, `validate`, the streaming pair) are not offered. A brotli-compressed
+that take bytes (`compile`, `validate`, the streaming pair) are not offered. `Instance` takes a package path too, as
+the second part of a split Unity game is made. A brotli-compressed
 `.wasm.br` is taken as the platform takes it: decoded by the engine's `readCompressedFile`.
 
 ## `requirePlugin`
@@ -95,9 +96,14 @@ its own `requirePlugin` before the adapter keeps it.
 (`new UnityManager(config)`, `onLaunchProgress`, `onModulePrepared`, `startGame`, and what the framework and the SDK call
 on it); the wasm from the `wasmcode` subpackage through `WXWebAssembly`; the data package (`TuanjieWebData1.0` /
 `UnityWebData1.0`) from the `data-package` subpackage or the build's CDN, written into the engine's file system; the
-engine's persistent `/idbfs` (PlayerPrefs, saves) kept in the game's user data instead of IndexedDB; `UnityLoader.SystemInfo`
-and the engine's module as `GameGlobal.Module` and `unityNamespace.Module` (the SDK's audio reads it there). What the platform's own plugin adds for its product -- a launch cover, a download cache, launch
-reports -- is not here: the launch events still fire, and reports go nowhere. The migo-conformance suite builds a
+engine's persistent `/idbfs` (PlayerPrefs, saves) kept in the game's user data instead of IndexedDB, through Tuanjie's hook or Unity's;
+`UnityLoader.SystemInfo` and the engine's module as `GameGlobal.Module`, `unityNamespace.Module` (the SDK's audio reads it
+there) and `manager.gameInstance.Module`; the build's configuration on the namespace. A game whose code was split
+(`wasmcode1`) starts once both parts are there. What the game downloads from its CDN is kept in the game's user data
+(`src/plugins/unity-cache.js`), by the settings and predicates of its `unity-namespace.js` (`isCacheableFile`, `maxStorage`,
+`releaseMemorySize`, `isErasableFile`, `bundleHashLength`): asset bundles are read from there, and the SDK's audio plays
+from there. What the platform's own plugin adds for its product -- a launch cover, launch reports -- is not here: the
+launch events still fire, and reports go nowhere. The migo-conformance suite builds a
 Tuanjie level through the editor's mini-game export and runs it on migo with this adapter
 (`games/tuanjie`, `game-tuanjie-cube-drop-minigame`).
 
@@ -108,6 +114,7 @@ src/
   index.js          entry -- builds and publishes globalThis.wx, WXWebAssembly and requirePlugin
   require-plugin.js  requirePlugin and the registry of the plugins provided here
   plugins/unity.js   UnityPlugin, the start-up of a Tuanjie (Unity) mini-game export
+  plugins/unity-cache.js  its download cache: the game's CDN files, kept in its user data
 scripts/
   build-bundle.mjs   esbuild → dist/migo-wx-adapter.bundle.js (IIFE; for prelude injection)
 tests/
