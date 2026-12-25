@@ -15,11 +15,11 @@ If your content calls `migo.*` directly, you don't need this adapter.
 
 ## What this is NOT
 
-A reimplementation of wx. For every capability migo also implements, `wx.foo` and `migo.foo` are **the same function reference** -- this adapter is a naming/shaping layer over migo's own capabilities, not a new implementation of them. If migo doesn't implement a given wx API, `wx.thatApi` is `undefined` here exactly as it is on `migo` directly; no adapter can manufacture a capability the runtime doesn't have.
+A reimplementation of wx. For every capability migo also implements, `wx.foo` and `migo.foo` are **the same function reference** -- this adapter is a naming/shaping layer over migo's own capabilities, not a new implementation of them. If migo doesn't implement a given wx API, `wx.thatApi` is `undefined` here exactly as it is on `migo` directly (ten open-data-domain APIs are left out on purpose, see below); no adapter can manufacture a capability the runtime doesn't have.
 
 Concretely, that makes `wx` itself genuinely small: it is migo's own property descriptors copied onto a new object, under wx's names where those differ (see below). There's no protocol translation, no polyfilling, no behavioral shimming of `wx.*` -- that's the difference between this and the [BOM/DOM adapter (migo-web-adapter)](https://github.com/minigame-labs/migo-web-adapter), which does real work because browsers and wx mini-games don't share a capability model. wx mini-games and migo do.
 
-Beside `wx` the adapter publishes the platform's two other globals a mini-game reaches for, which are the platform's and not capabilities of the runtime: `WXWebAssembly` and `requirePlugin` (below). They are written in terms of `migo.*`, and only where the platform defines them.
+Beside `wx` the adapter publishes the platform's two other globals a mini-game reaches for, which are the platform's and not capabilities of the runtime: `WXWebAssembly` and `requirePlugin` (below). They are written in terms of `migo.*`, and only where the platform defines them. It also removes the engine's Web Audio globals (`AudioContext`, `OfflineAudioContext`, `GainNode`, `webkitAudioContext`, ...), which the platform's global object does not have and mini-game code decides by: an Egret export that finds `window.AudioContext` loads its sounds in a way that never finishes. Web Audio is `wx.createWebAudioContext()`, as on the platform.
 
 ## Install
 
@@ -32,7 +32,7 @@ import "@minigame-labs/migo-wx-adapter";
 require("./src/index.js");
 ```
 
-The adapter detects re-entry via `globalThis.__migoWxAdapterInjected` and is safe to import twice. It's also safe to load alongside [`@minigame-labs/migo-web-adapter`](https://github.com/minigame-labs/migo-web-adapter) (BOM/DOM) -- they touch disjoint globals.
+The adapter detects re-entry via `globalThis.__migoWxAdapterInjected` and is safe to import twice. It publishes none of the globals [`@minigame-labs/migo-web-adapter`](https://github.com/minigame-labs/migo-web-adapter) (BOM/DOM) does, but beside it, browser content loses the Web Audio globals this adapter removes (above).
 
 ### Zero-touch testing via runtime boot prelude
 
@@ -62,7 +62,7 @@ RuntimeConfig config = new RuntimeConfig.Builder(context)
 
 ## Names that differ from `migo`
 
-Every `migo.*` name is published on `wx` as the same function. migo carries no platform's brand, so where wx names an API after its own platform, migo names it for what it does and this adapter publishes it under wx's name:
+Every `migo.*` name is published on `wx` as the same function, but for ten the platform's reference gives to the open data domain only (`getFriendCloudStorage`, `getGroupCloudStorage`, `getUserCloudStorage`, ...: `OPEN_DATA_DOMAIN_ONLY` in `src/index.js`). A main-domain game does not have them, and Cocos Creator 2.x's downloader takes their presence to mean it is in that domain. migo carries no platform's brand, so where wx names an API after its own platform, migo names it for what it does and this adapter publishes it under wx's name:
 
 | `migo` | `wx` |
 |---|---|
@@ -81,8 +81,10 @@ that take bytes (`compile`, `validate`, the streaming pair) are not offered. A b
 
 `requirePlugin(name, options)` answers the exports of a plugin the game declares in its `game.json` `plugins`, made
 once and shared by every `requirePlugin` of it. On the platform a plugin is code its provider hosts, not part of the
-game's package; here a plugin is one this adapter provides (`src/plugins/`). A plugin the game does not declare, or that
-no provider here implements, is "not defined", as the platform says of one the game may not use. A host that installs
+game's package; here a plugin is one this adapter provides (`src/plugins/`), or one whose code is in the package: a game engine
+plugin declared with a `path` is run from that folder, its `plugin.json` naming the entry (`main`), and
+`requirePlugin("name/file.js")` answers any file of it. A plugin the game does not declare, or that is neither, is
+"not defined", as the platform says of one the game may not use. A host that installs
 its own `requirePlugin` before the adapter keeps it.
 
 | Plugin | Provides |
