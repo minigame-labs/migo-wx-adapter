@@ -245,6 +245,90 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   assert.throws(() => persistentFileSystem({ filesystems: {} }, fs, root), /no MEMFS/);
 }
 
+// The engine's file system as emscripten builds it, as far as /idbfs goes: nodes, whose tables of operations are shared.
+function emscriptenFileSystem() {
+  const DIR = 0o40000, FILE = 0o100000;
+  const dirOps = {
+    mknod: (parent, name, mode) => MEMFS.createNode(parent, name, mode),
+    rename(node, dir, name) { delete node.parent.contents[node.name]; dir.contents[name] = node; node.parent = dir; node.name = name; },
+    unlink(parent, name) { delete parent.contents[name]; }, rmdir(parent, name) { delete parent.contents[name]; }, setattr() {},
+  };
+  const fileOps = { setattr(node, { size }) { if (size !== undefined) node.data = node.data.slice(0, size); } };
+  const fileStream = { write(stream, buffer) { stream.node.data = Uint8Array.from([...stream.node.data, ...buffer]); return buffer.length; }, read() {} };
+  const MEMFS = {
+    mount: () => MEMFS.createNode(null, "/", DIR),
+    createNode(parent, name, mode) {
+      const node = { parent, name, mode, node_ops: mode === DIR ? dirOps : fileOps, stream_ops: mode === DIR ? {} : fileStream, contents: {}, data: new Uint8Array(0) };
+      if (parent) parent.contents[name] = node;
+      return node;
+    },
+  };
+  let root = null, point = "";
+  const node = (path) => path.slice(point.length).split("/").filter(Boolean).reduce((at, name) => { if (!at.contents[name]) throw new Error(`ENOENT ${path}`); return at.contents[name]; }, root);
+  const split = (path) => [node(path.slice(0, path.lastIndexOf("/"))), path.slice(path.lastIndexOf("/") + 1)];
+  const make = (path, mode) => { const [dir, name] = split(path); if (dir.contents[name]) throw new Error("EEXIST"); return dir.node_ops.mknod(dir, name, mode); };
+  const FS = {
+    filesystems: { MEMFS }, reads: [],
+    mount(type, options, mountpoint) { point = mountpoint; root = type.mount({ mountpoint }); root.mount = { type, options, mountpoint }; return root; },
+    syncfs(populate, callback) { root.mount.type.syncfs(root.mount, populate, callback); },
+    mkdir(path) { if (path !== "/idbfs") make(path, DIR); },
+    lookupPath: (path) => ({ node: node(path) }),
+    open: (path) => { let is; try { is = node(path); } catch { is = make(path, FILE); } return { node: is, stream_ops: is.stream_ops }; },
+    write: (stream, data) => stream.stream_ops.write(stream, data, 0, data.length),
+    truncate(path, size) { const is = node(path); is.node_ops.setattr(is, { size }); },
+    writeFile(path, data) { const stream = FS.open(path); FS.truncate(path, 0); FS.write(stream, data); },
+    readFile(path) { FS.reads.push(path); return node(path).data; },
+    readdir: (dir) => [".", "..", ...Object.keys(node(dir).contents)],
+    stat: (path) => ({ mode: node(path).mode }), isDir: (mode) => mode === DIR,
+    unlink(path) { const [dir, name] = split(path); dir.node_ops.unlink(dir, name); },
+    rmdir(path) { const [dir, name] = split(path); dir.node_ops.rmdir(dir, name); },
+    rename(from, to) { const [dir, name] = split(to), is = node(from); is.parent.node_ops.rename(is, dir, name); },
+  };
+  return FS;
+}
+
+// Told of its changes: every kind of change is, a flush writes what changed and nothing else, and MEMFS stays itself.
+{
+  const FS = emscriptenFileSystem(), root = "usr/__UNITY_IDBFS";
+  const fs = fakeFileSystem({ [`${root}/a`]: bytes(1).buffer, [`${root}/d/b`]: bytes(2).buffer });
+  let told = 0;
+  const type = persistentFileSystem(FS, fs, root, () => { told++; });
+  const mounted = FS.mount(type, {}, "/idbfs").mount;
+  const wrote = [], write = fs.writeFileSync;
+  fs.writeFileSync = (path, data) => { wrote.push(path.slice(root.length)); write(path, data); };
+  const flush = () => { wrote.length = 0; FS.reads.length = 0; type.syncfs(mounted, false, (error) => assert.equal(error, null)); return [...wrote].sort(); };
+  const of = (path) => [...new Uint8Array(fs.store.get(root + path))];
+  type.syncfs(mounted, true, (error) => assert.equal(error, null));
+  assert.equal(told, 0, "what is read in at the start is no change");
+  assert.deepEqual([...FS.readFile("/idbfs/d/b")], [2]);
+  assert.deepEqual(flush(), [], "and is not written again");
+  assert.deepEqual(FS.reads, [], "nor read for it");
+
+  const change = (what, files, act) => { const before = told; act(); assert.ok(told > before, `${what} is told of`); assert.deepEqual(flush(), files, what); assert.deepEqual(flush(), [], `${what}: once`); };
+  const log = FS.open("/idbfs/d/b");
+  change("a write to a file that stays open", ["/d/b"], () => FS.write(log, bytes(3)));
+  assert.deepEqual(of("/d/b"), [2, 3]);
+  change("a new file", ["/c"], () => FS.writeFile("/idbfs/c", bytes(4)));
+  change("a file cut short", ["/d/b"], () => FS.truncate("/idbfs/d/b", 1));
+  assert.deepEqual(of("/d/b"), [2]);
+  change("a file under another name", ["/e"], () => FS.rename("/idbfs/c", "/idbfs/e"));
+  assert.deepEqual([fs.store.has(`${root}/c`), of("/e")], [false, [4]]);
+  change("a file over another", ["/a"], () => FS.rename("/idbfs/e", "/idbfs/a"));
+  assert.deepEqual(of("/a"), [4]);
+  change("a file gone", [], () => FS.unlink("/idbfs/a"));
+  assert.equal(fs.store.has(`${root}/a`), false);
+  change("a directory", ["/n/f"], () => { FS.mkdir("/idbfs/n"); FS.writeFile("/idbfs/n/f", bytes(5)); });
+  change("a directory under another name, and what is in it", ["/m/f"], () => FS.rename("/idbfs/n", "/idbfs/m"));
+  assert.deepEqual([fs.dirs.has(`${root}/n`), of("/m/f")], [false, [5]]);
+  change("the last file of a directory gone", [], () => FS.unlink("/idbfs/m/f"));
+  change("a directory gone", [], () => FS.rmdir("/idbfs/m"));
+  assert.equal(fs.dirs.has(`${root}/m`), false);
+  assert.equal(fs.dirs.has(`${root}/n`), false);
+  const before = told, other = FS.filesystems.MEMFS.createNode(null, "x", 0o100000);
+  other.stream_ops.write({ node: other }, bytes(1));
+  assert.equal(told, before, "a file of the engine's outside the directory is nobody's change");
+}
+
 // =====================================================================================================================
 // UnityPlugin's manager: the start-up, against a fake of the export's framework
 {
@@ -299,6 +383,49 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
     const canvas = {};
     const { default: UnityManager } = createUnityPlugin({ customEnv: { wx, unityNamespace: ns, canvas } });
     return { wx, fs, ns, canvas, seen, subpackages, instantiated, shown, UnityManager };
+  }
+
+  // The data package on the CDN: the file the subpackage would hold, by its name there; kept decompressed.
+  {
+    const whole = dataPackage([["data.unity3d", bytes(7, 8, 9)]]);
+    const packed = bytes(1, 2, 3).buffer;
+    const plain = `${CONFIG.DATA_CDN}/d00d.webgl.data.unityweb.bin`, kept = "wxfile://usr/__GAME_FILE_CACHE/d00d.webgl.data.unityweb.bin";
+    const launch = async (config, served, files = {}, change = () => {}) => {
+      const u = setUp(), asked = [], errors = [];
+      for (const [path, data] of Object.entries(files)) { u.fs.dirs.add("wxfile://usr/__GAME_FILE_CACHE"); u.fs.store.set(path, data); }
+      u.wx.request = ({ url, success }) => { asked.push(url); queueMicrotask(() => success(url in served ? { statusCode: 200, data: served[url] } : { statusCode: 404, data: new ArrayBuffer(0) })); };
+      u.fs.readCompressedFile = ({ filePath, compressionAlgorithm, success, fail }) => queueMicrotask(() => {
+        const is = u.fs.store.get(filePath);
+        if (compressionAlgorithm === "br" && is && String(new Uint8Array(is)) === "1,2,3") success({ data: whole }); else fail({ errMsg: "readCompressedFile:fail" });
+      });
+      change(u);
+      const m = new u.UnityManager({ ...CONFIG, loadDataPackageFromSubpackage: false, ...config });
+      m.onLogError = (error) => errors.push(error.message);
+      const error = console.error;
+      console.error = () => {};
+      try { m.startGame(); await new Promise((resolve) => setTimeout(resolve, 30)); } finally { console.error = error; }
+      return { asked, errors, started: JSON.stringify(u.seen.created) === JSON.stringify([["file", "/", "data.unity3d", [7, 8, 9]]]), store: u.fs.store };
+    };
+    const keptWhole = (store) => store.has(kept) && Buffer.from(store.get(kept)).equals(Buffer.from(whole));
+
+    let r = await launch({}, { [`${plain}.txt`]: whole });
+    assert.deepEqual([r.asked, r.errors, r.started], [[`${plain}.txt`], [], true], "not compressed, it is a .txt there");
+    assert.ok(keptWhole(r.store), "and is kept");
+    r = await launch({ compressDataPackage: true }, { [`${plain}.br`]: packed });
+    assert.deepEqual([r.asked, r.errors, r.started], [[`${plain}.br`], [], true], "compressed, a .br, which is decompressed here");
+    assert.ok(keptWhole(r.store), "what is kept is decompressed");
+    assert.equal(r.store.has(`${kept}.br`), false, "the compressed one is not left behind");
+    r = await launch({ compressDataPackage: true }, { [`${plain}.br`]: whole });
+    assert.deepEqual([r.errors, r.started], [[], true], "a server's Content-Encoding has it decompressed already");
+    r = await launch({}, {}, { [kept]: whole });
+    assert.deepEqual([r.asked, r.errors, r.started], [[], [], true], "the next launch downloads nothing");
+    r = await launch({}, { [`${plain}.txt`]: whole }, { [kept]: whole.slice(0, whole.byteLength - 1) });
+    assert.deepEqual([r.asked.length, r.errors, r.started, keptWhole(r.store)], [1, [], true, true], "a kept file that is not whole is downloaded again");
+    r = await launch({}, { [`${plain}.txt`]: whole }, {}, (u) => { u.fs.writeFile = ({ fail }) => queueMicrotask(() => fail({ errMsg: "writeFile:fail the maximum size of the file storage limit is exceeded" })); });
+    assert.deepEqual([r.errors, r.started], [[], true], "a file that cannot be kept stops no launch");
+    r = await launch({}, {});
+    assert.deepEqual([r.errors.length, r.started], [1, false], "a file that is not there is told of");
+    assert.match(r.errors[0], /\.txt: HTTP 404/);
   }
 
   const t = setUp();
@@ -444,7 +571,7 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
     unity.fs.dirs.add("wxfile://usr/__UNITY_IDBFS");
     const memory = new Map([["/idbfs", null]]);
     const mounts = [];
-    unity.ns.IDBFS = { mount: "IDBFS.mount", syncfs() { assert.fail("IndexedDB asked for"); } };
+    unity.ns.IDBFS = { mount: "IDBFS.mount", queuePersist() {}, syncfs() { assert.fail("IndexedDB asked for"); } };
     unity.ns.FS = {
       filesystems: { MEMFS: {} }, mkdir() {},
       mount(type, options, mountpoint) { mounts.push([type, options]); this.node = { mount: { type, mountpoint } }; return this.node; },
@@ -466,6 +593,45 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
     memory.set("/idbfs/save", bytes(4));
     unity.ns.IDBFS.syncfs(engine.__unityIdbfsMount.mount, false, (error) => assert.equal(error, null));
     assert.deepEqual([...new Uint8Array(unity.fs.store.get("wxfile://usr/__UNITY_IDBFS/save"))], [4], "and what it saves is written to the user data");
+  }
+
+  // Unity 2021's does not write it back in a mini-game, and with Module.indexedDB would look for a timer that is not
+  // there: the plugin writes the changes, at most once a second, and at once when the game is hidden.
+  {
+    const unity = setUp(), saved = "wxfile://usr/__UNITY_IDBFS/save";
+    unity.fs.store.set(saved, bytes(3).buffer);
+    unity.fs.dirs.add("wxfile://usr/__UNITY_IDBFS");
+    unity.ns.FS = emscriptenFileSystem();
+    unity.ns.IDBFS = { mount() { assert.fail("IDBFS mounted"); }, syncfs() { assert.fail("IndexedDB asked for"); } };
+    globalThis.GameGlobal.manager = new unity.UnityManager({ ...CONFIG });
+    globalThis.GameGlobal.manager.startGame();
+    for (let i = 0; i < 20 && !unity.seen.ran; i++) await tick();
+    const engine = globalThis.GameGlobal.manager.gameInstance.Module;
+    const timers = [], { setTimeout: set, clearTimeout: clear } = globalThis;
+    globalThis.setTimeout = (run, delay) => timers.push({ run, delay });
+    globalThis.clearTimeout = (id) => { timers[id - 1].run = () => assert.fail("a timer that was cleared"); };
+    try {
+      engine.unityFileSystemInit();
+      const now = () => [...new Uint8Array(unity.fs.store.get(saved))];
+      assert.deepEqual([...unity.ns.FS.readFile("/idbfs/save")], [3], "what was saved is there when the engine starts");
+      assert.equal(engine.indexedDB, undefined, "the engine is told of no IndexedDB");
+      assert.equal(timers.length, 0, "nothing to write yet");
+      unity.ns.FS.writeFile("/idbfs/save", bytes(4));
+      unity.ns.FS.writeFile("/idbfs/save", bytes(5));
+      assert.deepEqual(timers.map(({ delay }) => delay), [1000], "one write for the changes of a second");
+      assert.deepEqual(now(), [3]);
+      timers[0].run();
+      assert.deepEqual(now(), [5], "the changes are written to the user data");
+      unity.ns.FS.writeFile("/idbfs/save", bytes(6));
+      for (const [what, callback] of unity.shown) if (what === "hide") callback();
+      assert.deepEqual(now(), [6], "a hidden game's at once");
+      for (const [what, callback] of unity.shown) if (what === "hide") callback();
+      assert.equal(timers.length, 2);
+      assert.throws(() => timers[1].run(), /a timer that was cleared/, "and not again a second later");
+    } finally {
+      globalThis.setTimeout = set;
+      globalThis.clearTimeout = clear;
+    }
   }
 
   // A canvas that has an id keeps it.
