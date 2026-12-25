@@ -377,12 +377,20 @@ function ensureDirectory(fs, path) {
 // that mirrors it to a directory of the game's user data: read in when the engine populates it, written back -- and
 // what it no longer has removed -- when the engine flushes it. The framework mounts it through the
 // `tuanjieFileSystemInit` hook it calls in place of IDBFS's.
-export function persistentFileSystem(FS, fs, root) {
+//
+// An engine that never flushes it (Unity 2021's framework does not, in a mini-game) is given `changed`: a function called
+// at every change under the directory, for its caller to have `flush` called. A flush then writes only what changed.
+export function persistentFileSystem(FS, fs, root, changed = null) {
   const MEMFS = FS.filesystems && FS.filesystems.MEMFS;
   if (!MEMFS) throw new Error("UnityPlugin: the engine's file system has no MEMFS to keep /idbfs in");
   const exists = (path) => { try { fs.accessSync(path); return true; } catch { return false; } };
   const isDir = (path) => { try { return fs.statSync(path).isDirectory(); } catch { return false; } };
   const mkdirs = (path) => { if (!exists(path)) fs.mkdirSync(path, true); };
+  // What is stored already, where changes are told of: a file's node by the path it is stored at, while it is as it was.
+  const stored = new Map(), clean = new Set();
+  let populating = false;
+  const isStored = (target, node) => { stored.set(target, node); clean.add(node); };
+  const tell = (node) => { if (!populating) { clean.delete(node); changed(); } };
   function populate(mountpoint, from) {
     if (!isDir(from)) return;
     for (const name of fs.readdirSync(from)) {
@@ -392,6 +400,7 @@ export function persistentFileSystem(FS, fs, root) {
         populate(target, source);
       } else {
         FS.writeFile(target, new Uint8Array(fs.readFileSync(source)));
+        if (changed) isStored(source, FS.lookupPath(target).node);
       }
     }
   }
@@ -399,20 +408,51 @@ export function persistentFileSystem(FS, fs, root) {
     for (const name of FS.readdir(dir)) {
       if (name === "." || name === "..") continue;
       const path = `${dir}/${name}`;
-      const stat = FS.stat(path);
-      if (FS.isDir(stat.mode)) { out.push([path, null]); entries(path, out); } else out.push([path, FS.readFile(path)]);
+      const isDirectory = FS.isDir(FS.stat(path).mode);
+      out.push([path, isDirectory]);
+      if (isDirectory) entries(path, out);
     }
     return out;
+  }
+  // MEMFS's operations on a node, each telling of what it changed; a new node has them too.
+  const watching = new Map();
+  function watched(node) {
+    const told = (ops, names, target) => {
+      if (!ops) return ops;
+      if (!watching.has(ops)) {
+        const own = Object.assign({}, ops);
+        for (const name of names) {
+          if (typeof ops[name] !== "function") continue;
+          own[name] = (...args) => {
+            const result = ops[name](...args);
+            if (name === "mknod" || name === "symlink") watched(result);
+            tell(target(args));
+            return result;
+          };
+        }
+        watching.set(ops, own);
+        watching.set(own, own);
+      }
+      return watching.get(ops);
+    };
+    node.node_ops = told(node.node_ops, ["mknod", "symlink", "rename", "unlink", "rmdir", "setattr"], (args) => args[0]);
+    node.stream_ops = told(node.stream_ops, ["write", "allocate", "msync"], (args) => args[0].node);
+    return node;
   }
   function flush(mountpoint, to) {
     mkdirs(to);
     const kept = new Set();
-    for (const [path, bytes] of entries(mountpoint, [])) {
+    for (const [path, isDirectory] of entries(mountpoint, [])) {
       const target = to + path.slice(mountpoint.length);
       kept.add(target);
-      if (bytes === null) mkdirs(target);
-      else fs.writeFileSync(target, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+      if (isDirectory) { mkdirs(target); continue; }
+      const node = changed && FS.lookupPath(path).node;
+      if (changed && clean.has(node) && stored.get(target) === node) continue;
+      const bytes = FS.readFile(path);
+      fs.writeFileSync(target, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+      if (changed) isStored(target, node);
     }
+    for (const [target, node] of [...stored]) if (!kept.has(target)) { stored.delete(target); if (![...stored.values()].includes(node)) clean.delete(node); }
     const prune = (dir) => {
       for (const name of fs.readdirSync(dir)) {
         const path = `${dir}/${name}`;
@@ -421,11 +461,12 @@ export function persistentFileSystem(FS, fs, root) {
     };
     prune(to);
   }
-  return Object.assign({}, MEMFS, {
+  return Object.assign({}, MEMFS, changed && { mount: (...args) => watched(MEMFS.mount(...args)) }, {
     syncfs(mount, toMemory, callback) {
       try {
-        if (toMemory) populate(mount.mountpoint, root);
-        else flush(mount.mountpoint, root);
+        populating = true;
+        try { if (toMemory) populate(mount.mountpoint, root); } finally { populating = false; }
+        if (!toMemory) flush(mount.mountpoint, root);
         callback(null);
       } catch (error) {
         callback(error);
@@ -663,7 +704,7 @@ export function createUnityPlugin(options) {
       // The engine names its canvas by id for its input and its CSS selector (jsCanvasSelector): a mini-game canvas has
       // none of its own.
       if (canvas && !canvas.id) canvas.id = "canvas";
-      const persistentDirectory = () => persistentFileSystem(ns.FS, this._files, `${wx.env.USER_DATA_PATH}/__UNITY_IDBFS`);
+      const persistentDirectory = (changed) => persistentFileSystem(ns.FS, this._files, `${wx.env.USER_DATA_PATH}/__UNITY_IDBFS`, changed);
       const mountPersistent = (type) => {
         const FS = ns.FS;
         FS.mkdir("/idbfs");
@@ -700,12 +741,27 @@ export function createUnityPlugin(options) {
         // each have a hook of their own to mount it.
         tuanjieFileSystemInit() { mountPersistent(persistentDirectory()); },
         unityFileSystemInit() {
-          // Unity's writes it back through IDBFS itself, whenever the engine asks or -- with autoSyncPersistentDataPath --
-          // a file changes, to the mount it kept, and only if it was told there is an IndexedDB. So it stays IDBFS, with
+          // Unity 2022's writes it back through IDBFS itself, whenever the engine asks or -- with autoSyncPersistentDataPath
+          // -- a file changes, to the mount it kept, and only if it was told there is an IndexedDB. So it stays IDBFS, with
           // the user data for its database.
-          const own = persistentDirectory();
-          Module.indexedDB = true;
-          Module.__unityIdbfsMount = mountPersistent(ns.IDBFS ? Object.assign(ns.IDBFS, { syncfs: own.syncfs }) : own);
+          if (ns.IDBFS && typeof ns.IDBFS.queuePersist === "function") {
+            Module.indexedDB = true;
+            Module.__unityIdbfsMount = mountPersistent(Object.assign(ns.IDBFS, { syncfs: persistentDirectory().syncfs }));
+            return;
+          }
+          // An older one's does not, in a mini-game: the changes are written here, as often as that framework would (a
+          // second after the first of them) and when the game goes to the background, after which it may be killed. It is
+          // not told of an IndexedDB, which it would look for changes for with a timer of the page's loader.
+          let mount = null, timer = 0;
+          const write = () => {
+            if (!timer) return;
+            clearTimeout(timer);
+            timer = 0;
+            mount.type.syncfs(mount, false, (error) => { if (error) manager._error(error); });
+          };
+          const own = persistentDirectory(() => { if (!timer) timer = setTimeout(write, 1000); });
+          if (typeof wx.onHide === "function") wx.onHide(write);
+          mount = mountPersistent(own).mount;
         },
         preRun: [() => {
           // The data package's files, where the engine reads them: the root of its file system.
