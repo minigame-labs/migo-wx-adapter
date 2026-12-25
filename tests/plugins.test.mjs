@@ -394,7 +394,11 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
         split.wx.loadSubpackage({ name: "wasmcode1", success() { globalThis.GameGlobal.manager.subWasmDownloaded(1); there = true; } });
         return new Promise(() => {});
       },
-      preInstantiateWasm(_, imports) { log.push(`pre ${split.instantiated.length}`); imports.asm2wasm = {}; imported = imports; },
+      preInstantiateWasm(_, imports) {
+        // A newer splitter reads the platform's settings for it here, each with a default of its own.
+        assert.equal(globalThis.GameGlobal.manager.wasmsplit.getFeatures().delayInitTime, undefined);
+        log.push(`pre ${split.instantiated.length}`); imports.asm2wasm = {}; imported = imports;
+      },
       postInstantiateWasm(imports, result, receive) {
         log.push(`post ${there} ${imports === imported} ${globalThis.GameGlobal.manager.gameInstance.Module === split.ns.Module}`);
         receive(result.instance, result.module);

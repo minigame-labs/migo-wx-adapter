@@ -481,6 +481,10 @@ export function createUnityPlugin(options) {
         },
         reportGetFontCost() {},
       };
+      // What a newer splitter asks before the parts are joined: the platform's settings for it, by name. None is set, so it
+      // goes by its own. The rest of the platform's `wasmsplit` runs single functions of a third part, which a splitter
+      // does in the iOS high-performance mode only -- a mode no game is told it is in here.
+      this.wasmsplit = { getFeatures: () => ({}) };
       this._progress = [];
       this._prepared = [];
       this._launchedAt = Date.now();
