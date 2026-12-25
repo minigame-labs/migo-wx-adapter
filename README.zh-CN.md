@@ -15,11 +15,11 @@ migo 运行时默认只安装 `migo`。任何规模下 `wx` 都不是内置的�
 
 ## 这不是什么
 
-这不是 wx 的重新实现。对于 migo 也实现的每一个能力，`wx.foo` 与 `migo.foo` 都是**同一个函数引用**——这个适配层只是在 migo 自身能力之上做命名/形态映射，而不是重新实现它们。如果 migo 没有实现某个 wx API，那么 `wx.thatApi` 在这里就和直接在 `migo` 上一样是 `undefined`；没有哪个适配层能凭空造出运行时本身不具备的能力。
+这不是 wx 的重新实现。对于 migo 也实现的每一个能力，`wx.foo` 与 `migo.foo` 都是**同一个函数引用**——这个适配层只是在 migo 自身能力之上做命名/形态映射，而不是重新实现它们。如果 migo 没有实现某个 wx API，那么 `wx.thatApi` 在这里就和直接在 `migo` 上一样是 `undefined`（另有十个开放数据域 API 是有意不发布的，见下文）；没有哪个适配层能凭空造出运行时本身不具备的能力。
 
 具体来说，这让 `wx` 本身真正做到了很小：它就是把 migo 自身的属性描述符拷贝到一个新对象上，名字不同处用 wx 的名字（见下文）。`wx.*` 上没有协议转换，没有 polyfill，没有行为层面的垫片——这正是它与 [BOM/DOM 适配层（migo-web-adapter）](https://github.com/minigame-labs/migo-web-adapter) 的区别：后者要做真正的工作，因为浏览器与 wx 小游戏并不共享同一套能力模型；而 wx 小游戏与 migo 是共享的。
 
-除 `wx` 外，适配层还发布小游戏会用到的另外两个平台全局对象，它们属于平台、不是运行时的能力：`WXWebAssembly` 与 `requirePlugin`（见下文）。二者都以 `migo.*` 实现，且只实现平台定义的部分。
+除 `wx` 外，适配层还发布小游戏会用到的另外两个平台全局对象，它们属于平台、不是运行时的能力：`WXWebAssembly` 与 `requirePlugin`（见下文）。二者都以 `migo.*` 实现，且只实现平台定义的部分。它还会移除引擎的 Web Audio 全局对象（`AudioContext`、`OfflineAudioContext`、`GainNode`、`webkitAudioContext` 等）：平台的全局对象上没有它们，而小游戏代码会据此做判断——Egret 导出包若发现 `window.AudioContext`，加载声音的方式就永远不会完成。Web Audio 和平台上一样用 `wx.createWebAudioContext()`。
 
 ## 安装
 
@@ -32,7 +32,7 @@ import "@minigame-labs/migo-wx-adapter";
 require("./src/index.js");
 ```
 
-这个适配层通过 `globalThis.__migoWxAdapterInjected` 检测重复加载，可以安全地被 import 两次。它与 [`@minigame-labs/migo-web-adapter`](https://github.com/minigame-labs/migo-web-adapter)（BOM/DOM）同时加载也是安全的——两者涉及的全局对象互不重叠。
+这个适配层通过 `globalThis.__migoWxAdapterInjected` 检测重复加载，可以安全地被 import 两次。它不发布 [`@minigame-labs/migo-web-adapter`](https://github.com/minigame-labs/migo-web-adapter)（BOM/DOM）所发布的任何全局对象，但两者同时加载时，浏览器内容会失去本适配层移除的 Web Audio 全局对象（见上文）。
 
 ### 通过运行时启动前导脚本实现零改动测试
 
@@ -62,7 +62,7 @@ RuntimeConfig config = new RuntimeConfig.Builder(context)
 
 ## 与 `migo` 名字不同的 API
 
-每个 `migo.*` 名字都以同一个函数发布到 `wx` 上。migo 不带任何平台的品牌名，所以 wx 以自家平台命名的 API，在 migo 里按语义命名，由本适配器以 wx 的名字发布：
+每个 `migo.*` 名字都以同一个函数发布到 `wx` 上，只有十个除外：平台文档规定它们仅在开放数据域可用（`getFriendCloudStorage`、`getGroupCloudStorage`、`getUserCloudStorage` 等，见 `src/index.js` 的 `OPEN_DATA_DOMAIN_ONLY`）。主域的游戏没有这些 API，而 Cocos Creator 2.x 的下载器见到它们就认为自己在开放数据域里。migo 不带任何平台的品牌名，所以 wx 以自家平台命名的 API，在 migo 里按语义命名，由本适配器以 wx 的名字发布：
 
 | `migo` | `wx` |
 |---|---|
@@ -78,8 +78,9 @@ RuntimeConfig config = new RuntimeConfig.Builder(context)
 ## `requirePlugin`
 
 `requirePlugin(name, options)` 返回游戏在 `game.json` 的 `plugins` 里声明的插件的导出，每个插件只创建一次，所有
-`requirePlugin` 共享。平台上的插件是提供方托管的代码，不在游戏包里；这里的插件由本适配层提供（`src/plugins/`）。
-游戏没有声明的插件、或这里没有实现的插件都是"not defined"，与平台对游戏不能使用的插件的说法一致。宿主若在适配层之前装了自己的
+`requirePlugin` 共享。平台上的插件是提供方托管的代码，不在游戏包里；这里的插件由本适配层提供（`src/plugins/`），
+或者代码就在游戏包里：带 `path` 声明的游戏引擎插件从该目录运行，入口由其 `plugin.json` 的 `main` 指定，
+`requirePlugin("name/file.js")` 返回其中任一文件的导出。游戏没有声明的插件、或两者都不是的插件都是"not defined"，与平台对游戏不能使用的插件的说法一致。宿主若在适配层之前装了自己的
 `requirePlugin`，会保留宿主的。
 
 | 插件 | 提供 |
