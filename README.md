@@ -15,7 +15,7 @@ If your content calls `migo.*` directly, you don't need this adapter.
 
 ## What this is NOT
 
-A reimplementation of wx. For every capability migo also implements, `wx.foo` and `migo.foo` are **the same function reference** -- this adapter is a naming/shaping layer over migo's own capabilities, not a new implementation of them. If migo doesn't implement a given wx API, `wx.thatApi` is `undefined` here exactly as it is on `migo` directly (ten open-data-domain APIs are left out on purpose, see below); no adapter can manufacture a capability the runtime doesn't have.
+A reimplementation of wx. For every capability migo also implements, `wx.foo` and `migo.foo` are **the same function reference** (but three, which translate one scope's name: see [below](#names-that-differ-from-migo)) -- this adapter is a naming/shaping layer over migo's own capabilities, not a new implementation of them. If migo doesn't implement a given wx API, `wx.thatApi` is `undefined` here exactly as it is on `migo` directly (ten open-data-domain APIs are left out on purpose, see below); no adapter can manufacture a capability the runtime doesn't have.
 
 Concretely, that makes `wx` itself genuinely small: it is migo's own property descriptors copied onto a new object, under wx's names where those differ (see below). There's no protocol translation, no polyfilling, no behavioral shimming of `wx.*` -- that's the difference between this and the [BOM/DOM adapter (migo-web-adapter)](https://github.com/minigame-labs/migo-web-adapter), which does real work because browsers and wx mini-games don't share a capability model. wx mini-games and migo do.
 
@@ -62,11 +62,12 @@ RuntimeConfig config = new RuntimeConfig.Builder(context)
 
 ## Names that differ from `migo`
 
-Every `migo.*` name is published on `wx` as the same function, but for ten the platform's reference gives to the open data domain only (`getFriendCloudStorage`, `getGroupCloudStorage`, `getUserCloudStorage`, ...: `OPEN_DATA_DOMAIN_ONLY` in `src/index.js`). A main-domain game does not have them, and Cocos Creator 2.x's downloader takes their presence to mean it is in that domain. migo carries no platform's brand, so where wx names an API after its own platform, migo names it for what it does and this adapter publishes it under wx's name:
+Every `migo.*` name is published on `wx` as the same function, but for `authorize`, `getSetting` and `openSetting`, which translate the scope named in the table, and ten the platform's reference gives to the open data domain only (`getFriendCloudStorage`, `getGroupCloudStorage`, `getUserCloudStorage`, ...: `OPEN_DATA_DOMAIN_ONLY` in `src/index.js`). A main-domain game does not have them, and Cocos Creator 2.x's downloader takes their presence to mean it is in that domain. migo carries no platform's brand, so where wx names an API after its own platform, migo names it for what it does and this adapter publishes it under wx's name:
 
 | `migo` | `wx` |
 |---|---|
 | `updateHostApp` | `updateWeChatApp` |
+| `scope.friendInteraction` (in `authorize`, `getSetting` and `openSetting`) | `scope.WxFriendInteraction` |
 
 ## `WXWebAssembly`
 

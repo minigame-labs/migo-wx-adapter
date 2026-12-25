@@ -35,6 +35,10 @@ const WX_NAMES = {
   updateHostApp: "updateWeChatApp",
 };
 
+// The authorization scope whose name carries it: what content asks for, and what getSetting's table is keyed by.
+const WX_FRIEND_SCOPE = "scope.WxFriendInteraction";
+const MIGO_FRIEND_SCOPE = "scope.friendInteraction";
+
 // The ten APIs the platform's reference says are "only available in the open data domain" (the sub-domain a game
 // renders its friend ranking in): its main domain's `wx` has none of them. The engine publishes each one on `migo` -- as
 // a request the host may not answer -- so that every domain of content has the capability's name. Seen from a main-domain
@@ -70,6 +74,8 @@ if (!globalThis.__migoWxAdapterInjected) {
     if (desc) Object.defineProperty(wx, WX_NAMES[key] || key, desc);
   }
 
+  for (const name of ["authorize", "getSetting", "openSetting"]) speakWxScopes(wx, name);
+
   Object.defineProperty(globalThis, "wx", {
     value: wx, writable: true, enumerable: true, configurable: true,
   });
@@ -81,6 +87,38 @@ if (!globalThis.__migoWxAdapterInjected) {
   // Tuanjie (Unity) mini-game export (src/plugins/unity.js).
   registerPluginProvider("UnityPlugin", createUnityPlugin);
   installRequirePlugin(globalThis, globalThis.migo);
+}
+
+// Makes `wx[name]` take and answer the friend scope by the platform's name. The engine refuses a scope it does not
+// define, so the platform's own jumping game, which authorizes this one before its first jump, could not be started:
+// the host was never asked.
+function speakWxScopes(wx, name) {
+  const inner = wx[name];
+  if (typeof inner !== "function") return;
+  const answer = (res) => {
+    if (typeof res !== "object" || res === null) return res;
+    const { authSetting } = res;
+    if (typeof authSetting === "object" && authSetting !== null && MIGO_FRIEND_SCOPE in authSetting) {
+      authSetting[WX_FRIEND_SCOPE] = authSetting[MIGO_FRIEND_SCOPE];
+      delete authSetting[MIGO_FRIEND_SCOPE];
+    }
+    if (typeof res.errMsg === "string") res.errMsg = res.errMsg.replaceAll(MIGO_FRIEND_SCOPE, WX_FRIEND_SCOPE);
+    return res;
+  };
+  wx[name] = function (options) {
+    let asked = options;
+    if (typeof options === "object" && options !== null) {
+      asked = { ...options };
+      if (asked.scope === WX_FRIEND_SCOPE) asked.scope = MIGO_FRIEND_SCOPE;
+      for (const callback of ["success", "fail", "complete"]) {
+        const told = options[callback];
+        if (typeof told === "function") asked[callback] = (res) => told(answer(res));
+      }
+    }
+    const settled = inner(asked);
+    if (typeof settled !== "object" || settled === null || typeof settled.then !== "function") return settled;
+    return settled.then(answer, (error) => { throw answer(error); });
+  };
 }
 
 // The platform's global object has no Web Audio: a mini-game reaches it through wx.createWebAudioContext(), whose
