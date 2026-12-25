@@ -394,7 +394,11 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
         split.wx.loadSubpackage({ name: "wasmcode1", success() { globalThis.GameGlobal.manager.subWasmDownloaded(1); there = true; } });
         return new Promise(() => {});
       },
-      preInstantiateWasm(_, imports) { log.push(`pre ${split.instantiated.length}`); imports.asm2wasm = {}; imported = imports; },
+      preInstantiateWasm(_, imports) {
+        // A newer splitter reads the platform's settings for it here, each with a default of its own.
+        assert.equal(globalThis.GameGlobal.manager.wasmsplit.getFeatures().delayInitTime, undefined);
+        log.push(`pre ${split.instantiated.length}`); imports.asm2wasm = {}; imported = imports;
+      },
       postInstantiateWasm(imports, result, receive) {
         log.push(`post ${there} ${imports === imported} ${globalThis.GameGlobal.manager.gameInstance.Module === split.ns.Module}`);
         receive(result.instance, result.module);
@@ -591,6 +595,8 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
     request.open("GET", address, true);
     request.responseType = "arraybuffer";
     request.setRequestHeader("wechatminigame-skipclean", "1");
+    request.setRequestHeader("wechatminigame-preload", "1");
+    request.setRequestHeader("X-Game", "1");
     request.onload = () => heard.push(["load", request.isReadFromCache, [...new Uint8Array(request.response)]]);
     request.onsave = (file) => { heard.push(["save", file]); resolve(heard); };
     request.onsavefail = () => { heard.push(["savefail"]); resolve(heard); };
@@ -600,7 +606,7 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   });
   const answer = { statusCode: 200, header: {}, data: bytes(7, 8).buffer };
   assert.deepEqual(await get(url, answer), [["load", false, [7, 8]], ["save", path]], "downloaded, and onsave told of its file");
-  assert.equal("wechatminigame-skipclean" in calls[0].header, false, "the cache's header is not the server's");
+  assert.deepEqual(calls[0].header, { "X-Game": "1" }, "the cache's headers are not the server's");
   assert.deepEqual(await get(url, answer), [["load", true, [7, 8]], ["save", path]], "the next time, from the file");
   assert.equal(calls.length, 1, "with no request");
   assert.deepEqual(await get(`${CDN}StreamingAssets/gone.bundle`, { statusCode: 404, header: {}, data: bytes(1).buffer }), [["load", false, [1]], ["savefail"]],
