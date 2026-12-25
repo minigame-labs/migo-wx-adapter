@@ -179,9 +179,11 @@ export function unityCacheRequestClass(wx, cache) {
     }
 
     setRequestHeader(name, value) {
-      // The SDK's word to the cache, not to the server: this file is not to be removed to make room.
-      if (String(name).toLowerCase() === "wechatminigame-skipclean") this._keep = String(value) !== "0";
-      else this._headers[String(name)] = String(value);
+      // Headers of this prefix are the game's words to the cache, not to the server. Of them, `skipclean` keeps the file
+      // when room is made; `preload` (the bytes are not wanted, only the file) is answered as any other request is.
+      const key = String(name).toLowerCase();
+      if (key === "wechatminigame-skipclean") this._keep = String(value) !== "0";
+      else if (!key.startsWith("wechatminigame-")) this._headers[String(name)] = String(value);
     }
     getResponseHeader(name) {
       const want = String(name).toLowerCase();
