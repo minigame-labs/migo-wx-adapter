@@ -301,6 +301,49 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
     return { wx, fs, ns, canvas, seen, subpackages, instantiated, shown, UnityManager };
   }
 
+  // The data package on the CDN: the file the subpackage would hold, by its name there; kept decompressed.
+  {
+    const whole = dataPackage([["data.unity3d", bytes(7, 8, 9)]]);
+    const packed = bytes(1, 2, 3).buffer;
+    const plain = `${CONFIG.DATA_CDN}/d00d.webgl.data.unityweb.bin`, kept = "wxfile://usr/__GAME_FILE_CACHE/d00d.webgl.data.unityweb.bin";
+    const launch = async (config, served, files = {}, change = () => {}) => {
+      const u = setUp(), asked = [], errors = [];
+      for (const [path, data] of Object.entries(files)) { u.fs.dirs.add("wxfile://usr/__GAME_FILE_CACHE"); u.fs.store.set(path, data); }
+      u.wx.request = ({ url, success }) => { asked.push(url); queueMicrotask(() => success(url in served ? { statusCode: 200, data: served[url] } : { statusCode: 404, data: new ArrayBuffer(0) })); };
+      u.fs.readCompressedFile = ({ filePath, compressionAlgorithm, success, fail }) => queueMicrotask(() => {
+        const is = u.fs.store.get(filePath);
+        if (compressionAlgorithm === "br" && is && String(new Uint8Array(is)) === "1,2,3") success({ data: whole }); else fail({ errMsg: "readCompressedFile:fail" });
+      });
+      change(u);
+      const m = new u.UnityManager({ ...CONFIG, loadDataPackageFromSubpackage: false, ...config });
+      m.onLogError = (error) => errors.push(error.message);
+      const error = console.error;
+      console.error = () => {};
+      try { m.startGame(); await new Promise((resolve) => setTimeout(resolve, 30)); } finally { console.error = error; }
+      return { asked, errors, started: JSON.stringify(u.seen.created) === JSON.stringify([["file", "/", "data.unity3d", [7, 8, 9]]]), store: u.fs.store };
+    };
+    const keptWhole = (store) => store.has(kept) && Buffer.from(store.get(kept)).equals(Buffer.from(whole));
+
+    let r = await launch({}, { [`${plain}.txt`]: whole });
+    assert.deepEqual([r.asked, r.errors, r.started], [[`${plain}.txt`], [], true], "not compressed, it is a .txt there");
+    assert.ok(keptWhole(r.store), "and is kept");
+    r = await launch({ compressDataPackage: true }, { [`${plain}.br`]: packed });
+    assert.deepEqual([r.asked, r.errors, r.started], [[`${plain}.br`], [], true], "compressed, a .br, which is decompressed here");
+    assert.ok(keptWhole(r.store), "what is kept is decompressed");
+    assert.equal(r.store.has(`${kept}.br`), false, "the compressed one is not left behind");
+    r = await launch({ compressDataPackage: true }, { [`${plain}.br`]: whole });
+    assert.deepEqual([r.errors, r.started], [[], true], "a server's Content-Encoding has it decompressed already");
+    r = await launch({}, {}, { [kept]: whole });
+    assert.deepEqual([r.asked, r.errors, r.started], [[], [], true], "the next launch downloads nothing");
+    r = await launch({}, { [`${plain}.txt`]: whole }, { [kept]: whole.slice(0, whole.byteLength - 1) });
+    assert.deepEqual([r.asked.length, r.errors, r.started, keptWhole(r.store)], [1, [], true, true], "a kept file that is not whole is downloaded again");
+    r = await launch({}, { [`${plain}.txt`]: whole }, {}, (u) => { u.fs.writeFile = ({ fail }) => queueMicrotask(() => fail({ errMsg: "writeFile:fail the maximum size of the file storage limit is exceeded" })); });
+    assert.deepEqual([r.errors, r.started], [[], true], "a file that cannot be kept stops no launch");
+    r = await launch({}, {});
+    assert.deepEqual([r.errors.length, r.started], [1, false], "a file that is not there is told of");
+    assert.match(r.errors[0], /\.txt: HTTP 404/);
+  }
+
   const t = setUp();
   const manager = new t.UnityManager({ ...CONFIG });
   assert.ok(t.fs.dirs.has("wxfile://usr/__GAME_FILE_CACHE"), "PLUGIN_CACHE_PATH is made with the manager, where the SDK makes its own directories");

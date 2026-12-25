@@ -45,12 +45,21 @@ function utf8(bytes) {
   return out;
 }
 
+function dataMagic(bytes) {
+  return DATA_MAGICS.find((m) => m.length <= bytes.length && [...m].every((c, i) => bytes[i] === c.charCodeAt(0)));
+}
+// Whether these are a data package's bytes: a server that sends the file with a Content-Encoding has it decompressed on
+// its way here.
+function isDataPackage(buffer) {
+  return dataMagic(new Uint8Array(buffer)) !== undefined;
+}
+
 /// The files of a data package: `[path, bytes]` in the order it lists them. Its header is a magic string, the header's
 /// length (u32, little-endian) and, for each file, its offset, its size and its path's length (u32 each) and its path.
 export function parseDataPackage(buffer) {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const magic = DATA_MAGICS.find((m) => m.length <= bytes.length && [...m].every((c, i) => bytes[i] === c.charCodeAt(0)));
+  const magic = dataMagic(bytes);
   if (!magic) throw new Error("UnityPlugin: the data package does not start with a data package's magic");
   const headerSize = view.getUint32(magic.length, true);
   const files = [];
@@ -561,13 +570,36 @@ export function createUnityPlugin(options) {
     _dataPackage() {
       const c = this.config;
       const file = `${c.DATA_FILE_MD5}.${c.GAME_NAME}.data.unityweb.bin`;
+      const suffix = c.compressDataPackage ? ".br" : ".txt";
       if (c.loadDataPackageFromSubpackage) {
-        return loadSubpackage(wx, "data-package")
-          .then(() => readPackageFile(this._files, `data-package/${file}${c.compressDataPackage ? ".br" : ".txt"}`));
+        return loadSubpackage(wx, "data-package").then(() => readPackageFile(this._files, `data-package/${file}${suffix}`));
       }
+      // On the CDN it is the same file as in the subpackage, by the same name. The platform keeps it as it is once it is
+      // decompressed, under the name without the suffix, and later launches read that.
       const ns = env.unityNamespace || globalThis.unityNamespace || {};
       const cdn = String(c.DATA_CDN || "").replace(/\/$/, "");
-      return download(wx, `${cdn}/${ns.dataFileSubPrefix || ""}${file}`);
+      const kept = `${this.PLUGIN_CACHE_PATH}/${file}`;
+      const fetched = async () => {
+        let data = await download(wx, `${cdn}/${ns.dataFileSubPrefix || ""}${file}${suffix}`);
+        if (c.compressDataPackage && !isDataPackage(data)) data = await this._decompressed(data, `${kept}.br`);
+        // Not waited for, and no launch fails for it: a file that could not be kept is downloaded again.
+        if (isDataPackage(data)) this.fs.writeFile(kept, data).catch((error) => debug(String(error)));
+        return data;
+      };
+      if (!this.fs.getCachePath(kept)) return fetched();
+      return this.fs.read(kept).then((data) => { parseDataPackage(data); return data; }).catch(fetched);
+    }
+
+    // The file system is what decompresses, and it does so from a file.
+    async _decompressed(data, path) {
+      await new Promise((resolve, reject) => this._files.writeFile({
+        filePath: path, data, success: resolve, fail: (err) => reject(new Error(`UnityPlugin: ${path}: ${err && err.errMsg}`)),
+      }));
+      try {
+        return await readPackageFile(this._files, path);
+      } finally {
+        try { this._files.unlinkSync(path); } catch { /* it is the cache's to remove */ }
+      }
     }
 
     // A game whose code was split (`unityNamespace.useWasmCodeSplit`). The platform's tool cuts a game's WebAssembly in two -- what a launch needs in the
@@ -695,6 +727,7 @@ export function createUnityPlugin(options) {
       // The engine starts once its code's subpackage is there, after startGame has returned: game.js publishes the
       // manager as GameGlobal.manager only then, and the engine calls it from its first line.
       const data = this._dataPackage();
+      data.catch(() => {}); // it may fail before the code is there; it is told of below, once
       wasmcode
         .then(() => {
           // The SDK reaches the engine's module as GameGlobal.Module (its SendMessage, its exports) and, in its audio,
