@@ -15,7 +15,7 @@ migo 运行时默认只安装 `migo`。任何规模下 `wx` 都不是内置的�
 
 ## 这不是什么
 
-这不是 wx 的重新实现。对于 migo 也实现的每一个能力，`wx.foo` 与 `migo.foo` 都是**同一个函数引用**——这个适配层只是在 migo 自身能力之上做命名/形态映射，而不是重新实现它们。如果 migo 没有实现某个 wx API，那么 `wx.thatApi` 在这里就和直接在 `migo` 上一样是 `undefined`（另有十个开放数据域 API 是有意不发布的，见下文）；没有哪个适配层能凭空造出运行时本身不具备的能力。
+这不是 wx 的重新实现。对于 migo 也实现的每一个能力，`wx.foo` 与 `migo.foo` 都是**同一个函数引用**（只有三个例外，它们要翻译一个 scope 的名字，见[下文](#与-migo-名字不同的-api)）——这个适配层只是在 migo 自身能力之上做命名/形态映射，而不是重新实现它们。如果 migo 没有实现某个 wx API，那么 `wx.thatApi` 在这里就和直接在 `migo` 上一样是 `undefined`（另有十个开放数据域 API 是有意不发布的，见下文）；没有哪个适配层能凭空造出运行时本身不具备的能力。
 
 具体来说，这让 `wx` 本身真正做到了很小：它就是把 migo 自身的属性描述符拷贝到一个新对象上，名字不同处用 wx 的名字（见下文）。`wx.*` 上没有协议转换，没有 polyfill，没有行为层面的垫片——这正是它与 [BOM/DOM 适配层（migo-web-adapter）](https://github.com/minigame-labs/migo-web-adapter) 的区别：后者要做真正的工作，因为浏览器与 wx 小游戏并不共享同一套能力模型；而 wx 小游戏与 migo 是共享的。
 
@@ -62,11 +62,12 @@ RuntimeConfig config = new RuntimeConfig.Builder(context)
 
 ## 与 `migo` 名字不同的 API
 
-每个 `migo.*` 名字都以同一个函数发布到 `wx` 上，只有十个除外：平台文档规定它们仅在开放数据域可用（`getFriendCloudStorage`、`getGroupCloudStorage`、`getUserCloudStorage` 等，见 `src/index.js` 的 `OPEN_DATA_DOMAIN_ONLY`）。主域的游戏没有这些 API，而 Cocos Creator 2.x 的下载器见到它们就认为自己在开放数据域里。migo 不带任何平台的品牌名，所以 wx 以自家平台命名的 API，在 migo 里按语义命名，由本适配器以 wx 的名字发布：
+每个 `migo.*` 名字都以同一个函数发布到 `wx` 上。例外有两类：`authorize`、`getSetting`、`openSetting` 要翻译下表里的 scope 名；另有十个不发布：平台文档规定它们仅在开放数据域可用（`getFriendCloudStorage`、`getGroupCloudStorage`、`getUserCloudStorage` 等，见 `src/index.js` 的 `OPEN_DATA_DOMAIN_ONLY`）。主域的游戏没有这些 API，而 Cocos Creator 2.x 的下载器见到它们就认为自己在开放数据域里。migo 不带任何平台的品牌名，所以 wx 以自家平台命名的 API，在 migo 里按语义命名，由本适配器以 wx 的名字发布：
 
 | `migo` | `wx` |
 |---|---|
 | `updateHostApp` | `updateWeChatApp` |
+| `scope.friendInteraction`（用于 `authorize`、`getSetting`、`openSetting`） | `scope.WxFriendInteraction` |
 
 ## `WXWebAssembly`
 

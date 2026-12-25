@@ -13,6 +13,15 @@ const fakeMigo = {
   clearStorage: () => {},
   // migo's brand-free name for an API wx names after itself.
   updateHostApp: () => {},
+  // The engine's scopes: it refuses one it does not define, before its host hears of it.
+  authorize(options) {
+    asked.push(options.scope);
+    if (options.scope === "scope.friendInteraction" && !decided.refuse) return engineAnswer(options, { errMsg: "authorize:ok" });
+    const why = options.scope === "scope.friendInteraction" ? "auth deny: scope.friendInteraction is not granted" : "invalid scope";
+    return engineAnswer(options, null, { errMsg: `authorize:fail ${why}` });
+  },
+  getSetting: (options) => engineAnswer(options || {}, { errMsg: "getSetting:ok", authSetting: { ...decided.setting } }),
+  openSetting: (options) => engineAnswer(options || {}, { errMsg: "openSetting:ok", authSetting: { ...decided.setting } }),
   // Requests the platform's reference says only the open data domain has (and two its main domain has).
   getFriendCloudStorage: () => {},
   getGroupCloudStorage: () => {},
@@ -50,6 +59,16 @@ const fakeMigo = {
     },
   }),
 };
+const asked = [];
+const decided = { refuse: false, setting: { "scope.camera": true, "scope.friendInteraction": false } };
+// As the engine answers: through the callbacks when one is given, through a promise otherwise.
+function engineAnswer({ success, fail, complete }, result, error) {
+  if (!success && !fail && !complete) return error ? Promise.reject(error) : Promise.resolve(result);
+  queueMicrotask(() => {
+    if (error) fail?.(error); else success?.(result);
+    complete?.(error || result);
+  });
+}
 const reads = [];
 const compressedReads = [];
 const PACKAGE = {
@@ -83,14 +102,43 @@ assert.equal(wx.clearStorage, fakeMigo.clearStorage);
 
 // 2. Every migo name reaches wx -- nothing on migo is kept off wx, but the ten APIs the platform's reference gives only
 //    to the open data domain (3. below). Gamepads included: they are wx's own device API, not a browser-only extra.
+// The three that take or answer scope names are wrapped, for the friend scope (above).
+const SPEAK_SCOPES = ["authorize", "getSetting", "openSetting"];
 const OPEN_DATA_ONLY = ["getFriendCloudStorage", "getGroupCloudStorage", "getUserCloudStorage"];
 for (const key of Object.getOwnPropertyNames(fakeMigo)) {
   if (key === "updateHostApp" || OPEN_DATA_ONLY.includes(key)) continue;
+  if (SPEAK_SCOPES.includes(key)) {
+    assert.equal(typeof wx[key], "function", `wx.${key}`);
+    continue;
+  }
   assert.equal(wx[key], fakeMigo[key], `wx.${key} === migo.${key}`);
 }
 
 // 3. An API wx names after the platform reaches wx under that name, and only
 //    under it.
+// The friend scope goes by the platform's name on this side: asked for, in the table of decisions, and in a refusal.
+{
+  const FRIENDS = "scope.WxFriendInteraction";
+  const SETTING = { "scope.camera": true, [FRIENDS]: false };
+  const calledBack = (name, options = {}) => new Promise((resolve) => {
+    const heard = [];
+    wx[name]({ ...options, success: (r) => heard.push("success", r), fail: (e) => heard.push("fail", e), complete: (r) => { heard.push("complete", r); resolve(heard); } });
+  });
+  const options = { scope: FRIENDS };
+  assert.deepEqual(await wx.authorize(options), { errMsg: "authorize:ok" });
+  assert.deepEqual(options, { scope: FRIENDS }, "content's own options are not written to");
+  await assert.rejects(wx.authorize({ scope: "scope.nonsense" }), { errMsg: "authorize:fail invalid scope" });
+  assert.deepEqual(asked, ["scope.friendInteraction", "scope.nonsense"]);
+  decided.refuse = true;
+  const refusal = { errMsg: `authorize:fail auth deny: ${FRIENDS} is not granted` };
+  await assert.rejects(wx.authorize({ scope: FRIENDS }), refusal);
+  assert.deepEqual(await calledBack("authorize", { scope: FRIENDS }), ["fail", refusal, "complete", refusal]);
+  for (const name of ["getSetting", "openSetting"]) {
+    const answer = { errMsg: `${name}:ok`, authSetting: SETTING };
+    assert.deepEqual(await wx[name](), answer);
+    assert.deepEqual(await calledBack(name), ["success", answer, "complete", answer]);
+  }
+}
 assert.equal(wx.updateWeChatApp, fakeMigo.updateHostApp, "wx.updateWeChatApp === migo.updateHostApp");
 assert.equal(typeof wx.updateHostApp, "undefined", "migo's own name is not a wx name");
 // The open data domain's APIs are not the main domain's: a Cocos 2.x downloader reads these two to tell the domains apart.
