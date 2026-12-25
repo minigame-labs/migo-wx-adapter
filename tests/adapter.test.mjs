@@ -32,6 +32,15 @@ const fakeMigo = {
       const data = PACKAGE[filePath];
       queueMicrotask(() => (data ? success({ data }) : fail({ errMsg: `readFile:fail no such file or directory ${filePath}` })));
     },
+    readFileSync(filePath) {
+      if (!PACKAGE[filePath]) throw new Error(`readFileSync:fail no such file or directory ${filePath}`);
+      return new Uint8Array(PACKAGE[filePath]).buffer;
+    },
+    readCompressedFileSync({ filePath, compressionAlgorithm }) {
+      assert.equal(compressionAlgorithm, "br");
+      if (!PACKAGE[filePath]) throw new Error(`readCompressedFileSync:fail no such file or directory ${filePath}`);
+      return new Uint8Array(brotliDecompressSync(PACKAGE[filePath])).buffer;
+    },
     readCompressedFile({ filePath, compressionAlgorithm, success, fail }) {
       compressedReads.push([filePath, compressionAlgorithm]);
       const data = PACKAGE[filePath];
@@ -110,7 +119,7 @@ assert.ok(wx.createWebAudioContext() instanceof FakeAudioContext, "and still mak
 //    file system; everything else is WebAssembly's own.
 const WXW = globalThis.WXWebAssembly;
 assert.equal(typeof WXW, "object", "WXWebAssembly is published");
-for (const name of ["Memory", "Table", "Global", "Module", "Instance", "CompileError", "LinkError", "RuntimeError"]) {
+for (const name of ["Memory", "Table", "Global", "Module", "CompileError", "LinkError", "RuntimeError"]) {
   assert.equal(WXW[name], WebAssembly[name], `WXWebAssembly.${name} is WebAssembly.${name}`);
 }
 for (const name of ["compile", "compileStreaming", "instantiateStreaming", "validate"]) {
@@ -145,6 +154,15 @@ assert.equal(compressed.instance.exports.add(20, 22), 42, "the brotli module rea
 assert.deepEqual(compressedReads, [["wasm/add.wasm.br", "br"]], "decoded by readCompressedFile, as br");
 assert.deepEqual(reads, [], "and not read as plain bytes");
 await refused("wasm/missing.wasm.br", /wasm\/missing\.wasm\.br: readCompressedFile:fail no such file/, "a missing .br names itself");
+
+// Instance takes a path too, and has the instance when it returns: a game whose code was split loads its second part
+// so, inside a call the first part made. A Module it takes as WebAssembly's does.
+const inPlace = new WXW.Instance("wasm/add.wasm.br", {});
+assert.equal(inPlace.exports.add(4, 5), 9, "a brotli module of the package, at once");
+assert.equal(new WXW.Instance("wasm/add.wasm").exports.add(1, 1), 2, "and a plain one");
+assert.equal(new WXW.Instance(module, {}).exports.add(6, 1), 7, "a Module is instantiated");
+assert.ok(inPlace instanceof WebAssembly.Instance && inPlace instanceof WXW.Instance);
+assert.throws(() => new WXW.Instance("wasm/missing.wasm.br", {}), /no such file/, "a missing file is thrown");
 
 // Idempotency on re-entry is exercised in bundle.test.mjs, which runs the
 // raw script twice via vm.runInContext -- ESM import caching makes a second

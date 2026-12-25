@@ -51,6 +51,9 @@ function fakeFileSystem(files = {}) {
       queueMicrotask(() => (store.has(filePath) ? success({ data: asBuffer(store.get(filePath)).slice(0) }) : fail(missing("readFile", filePath))));
     },
     readCompressedFile({ filePath, fail }) { queueMicrotask(() => fail(missing("readCompressedFile", filePath))); },
+    writeFile({ filePath, data, success, fail }) {
+      queueMicrotask(() => { try { fs.writeFileSync(filePath, data); } catch (error) { fail(error); return; } success(); });
+    },
     unlink({ filePath, complete }) { store.delete(filePath); queueMicrotask(() => complete && complete()); },
   };
   return fs;
@@ -336,7 +339,10 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   ], "the data package's files written where the engine reads them");
   assert.equal(prepared.length, 1, "onModulePrepared called with the module");
   const Module = prepared[0];
-  assert.equal(manager.gameInstance, Module);
+  assert.equal(manager.gameInstance.Module, Module, "gameInstance.Module, where the SDK's video, adverts and open data domain read it");
+  assert.equal(manager.mainCalled, false);
+  Module.calledMainCb();
+  assert.equal(manager.mainCalled, true, "the manager says once the engine's main has been called");
   assert.equal(globalThis.GameGlobal.Module, Module, "GameGlobal.Module, which the SDK calls SendMessage on");
   assert.equal(t.ns.Module, Module, "unityNamespace.Module, where the SDK's audio reads a clip from the heap");
   assert.equal(sdkNamespace.Module, Module, "on GameGlobal.unityNamespace too, the object the SDK's audio reads, when it is another");
@@ -351,6 +357,99 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   assert.deepEqual([...new Set(events)].sort((a, b) => a - b), [0, 1, 2, 3, 5, 6], "every launch stage reported");
   assert.equal(events[0], 0, "the plugin's launch first");
   assert.equal(events[events.length - 1], 6, "the game prepared last");
+
+  // The SDK's audio: a clip's bytes kept in a file of a directory that is not there yet.
+  await manager.writeFile("wxfile://usr/__GAME_FILE_CACHE/temp-audio/1.mp3", bytes(5, 6).buffer);
+  assert.deepEqual([...new Uint8Array(t.fs.store.get("wxfile://usr/__GAME_FILE_CACHE/temp-audio/1.mp3"))], [5, 6], "writeFile makes the file");
+
+  // A game whose code was split, by what the splitter's code in its package does: it asks for the second part's
+  // subpackage and tells the manager once it is there, adds imports before the first part is instantiated, and needs
+  // the second part on hand -- it may compile it where it stands -- from then on.
+  {
+    const split = setUp();
+    const log = [];
+    let there = false, imported = null;
+    split.wx.loadSubpackage = ({ name, success }) => {
+      split.subpackages.push(name);
+      setTimeout(success, name === "wasmcode1" ? 30 : 0);
+    };
+    Object.assign(split.ns, {
+      useWasmCodeSplit: true,
+      compileSubWasm() {
+        split.ns.eventLog("start");
+        log.push(`wasmcode1/${split.ns.CODE_FILE_MD5}.${split.ns.GAME_NAME}`);
+        split.wx.loadSubpackage({ name: "wasmcode1", success() { globalThis.GameGlobal.manager.subWasmDownloaded(1); there = true; } });
+        return new Promise(() => {});
+      },
+      preInstantiateWasm(_, imports) { log.push(`pre ${split.instantiated.length}`); imports.asm2wasm = {}; imported = imports; },
+      postInstantiateWasm(imports, result, receive) {
+        log.push(`post ${there} ${imports === imported} ${globalThis.GameGlobal.manager.gameInstance.Module === split.ns.Module}`);
+        receive(result.instance, result.module);
+      },
+    });
+    const splitManager = new split.UnityManager({ ...CONFIG });
+    const launch = [];
+    splitManager.onLaunchProgress((event) => launch.push(event.data.useCodeSplit));
+    globalThis.GameGlobal.manager = splitManager;
+    splitManager.startGame();
+    for (let i = 0; i < 100 && !split.seen.ran; i++) await tick();
+    assert.deepEqual(log, ["wasmcode1/c0de.webgl", "pre 0", "post true true true"],
+      "the second part fetched, the imports completed before the first part is instantiated, and the parts joined once both are there");
+    assert.deepEqual(split.instantiated, [[codePath, { env: "imports", asm2wasm: {} }]]);
+    assert.deepEqual(split.seen.received, ["instance", "module"], "the instance handed on by the splitter's code");
+    assert.deepEqual([...new Set(launch)], [true], "and the launch events say so");
+
+    // Its second part cannot be had: the game hears of it.
+    const cut = setUp();
+    cut.wx.loadSubpackage = ({ success }) => setTimeout(success, 0);
+    Object.assign(cut.ns, {
+      useWasmCodeSplit: true, preInstantiateWasm() {}, postInstantiateWasm() { assert.fail("joined without its second part"); },
+      compileSubWasm() { setTimeout(() => globalThis.GameGlobal.manager.subWasmDownloadError({ errMsg: "loadSubpackage:fail gone" }), 0); },
+    });
+    const cutManager = new cut.UnityManager({ ...CONFIG });
+    const told = [];
+    cutManager.onLogError = (error) => told.push(String(error));
+    globalThis.GameGlobal.manager = cutManager;
+    const loud = console.error;
+    console.error = () => {};
+    try {
+      cutManager.startGame();
+      for (let i = 0; i < 20 && !told.length; i++) await tick();
+    } finally { console.error = loud; }
+    assert.match(told.join(), /the subpackage wasmcode1: loadSubpackage:fail gone/);
+  }
+
+  // Unity's framework (Tuanjie's calls tuanjieFileSystemInit) mounts /idbfs through its own hook, and writes it back
+  // through IDBFS: queuePersist, which the engine's sync reaches only with Module.indexedDB, for the mount it kept.
+  {
+    const unity = setUp();
+    unity.fs.store.set("wxfile://usr/__UNITY_IDBFS/save", bytes(3).buffer);
+    unity.fs.dirs.add("wxfile://usr/__UNITY_IDBFS");
+    const memory = new Map([["/idbfs", null]]);
+    const mounts = [];
+    unity.ns.IDBFS = { mount: "IDBFS.mount", syncfs() { assert.fail("IndexedDB asked for"); } };
+    unity.ns.FS = {
+      filesystems: { MEMFS: {} }, mkdir() {},
+      mount(type, options, mountpoint) { mounts.push([type, options]); this.node = { mount: { type, mountpoint } }; return this.node; },
+      syncfs(populate, callback) { const { mount } = this.node; mount.type.syncfs(mount, populate, callback); },
+      writeFile(path, data) { memory.set(path, data); }, readFile: (path) => memory.get(path),
+      readdir: () => [".", "..", ...[...memory.keys()].filter((p) => p !== "/idbfs").map((p) => p.slice(7))],
+      stat: () => ({ mode: 0 }), isDir: () => false,
+    };
+    globalThis.GameGlobal.manager = new unity.UnityManager({ ...CONFIG });
+    globalThis.GameGlobal.manager.startGame();
+    for (let i = 0; i < 20 && !unity.seen.ran; i++) await tick();
+    const engine = globalThis.GameGlobal.manager.gameInstance.Module;
+    engine.autoSyncPersistentDataPath = true;
+    engine.unityFileSystemInit();
+    assert.deepEqual([...memory.get("/idbfs/save")], [3], "what was saved is there when the engine starts");
+    assert.equal(mounts[0][0], unity.ns.IDBFS, "still IDBFS's mount, which marks changed files");
+    assert.deepEqual(mounts[0][1], { autoPersist: true });
+    assert.equal(engine.indexedDB, true, "the engine's sync goes through");
+    memory.set("/idbfs/save", bytes(4));
+    unity.ns.IDBFS.syncfs(engine.__unityIdbfsMount.mount, false, (error) => assert.equal(error, null));
+    assert.deepEqual([...new Uint8Array(unity.fs.store.get("wxfile://usr/__UNITY_IDBFS/save"))], [4], "and what it saves is written to the user data");
+  }
 
   // A canvas that has an id keeps it.
   const named = setUp();

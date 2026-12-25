@@ -15,6 +15,9 @@
 //     request class its web requests are made with (unityCacheRequestClass).
 //   - `GameGlobal.Module`, the engine's module, which the SDK calls into (SendMessage), and the same module as
 //     `GameGlobal.unityNamespace.Module`, where the SDK's audio reads it (a clip's bytes from its heap, its callbacks).
+//   - `manager.gameInstance.Module`, the same module, where the SDK's video, open data domain and adverts read it and
+//     where the code splitter puts the first part's exports.
+//   - A game whose code was split (`preInstantiateWasm` and the rest on unityNamespace): see `_instantiateSplit`.
 //   - What the framework and the SDK call on the manager: `Logger`, `TimeLogger`, `reporter`, `fs`, `isVisible`,
 //     `getCachePath`, `PLUGIN_CACHE_PATH` (made when the manager is), `hideLoadingPage`, `font`, and the rest below.
 //
@@ -384,7 +387,8 @@ export function createUnityPlugin(options) {
   class UnityManager {
     constructor(config) {
       this.config = config;
-      this.gameInstance = null;
+      this.gameInstance = { Module: null };
+      this.mainCalled = false;
       this.Module = null;
       this.onLogError = null;
       this.assetPath = `${String(config.DATA_CDN || "").replace(/\/$/, "")}/Assets`;
@@ -419,6 +423,7 @@ export function createUnityPlugin(options) {
           if (typeof fail === "function") fail({ errMsg: "getCommonFont:fail no common font is offered" });
           if (typeof complete === "function") complete();
         },
+        reportGetFontCost() {},
       };
       this._progress = [];
       this._prepared = [];
@@ -427,6 +432,8 @@ export function createUnityPlugin(options) {
       this._preloadList = [];
       this._concurrent = 0;
       this._started = false;
+      this._split = false;
+      this._secondPart = null;
     }
 
     onLaunchProgress(callback) { if (typeof callback === "function") this._progress.push(callback); }
@@ -439,7 +446,16 @@ export function createUnityPlugin(options) {
     removeFile(path) {
       return new Promise((resolve) => this.fs.unlink({ filePath: path, complete: () => resolve() }));
     }
+    // The SDK's audio keeps a clip it was handed the bytes of in a file, and plays that.
+    writeFile(path, data) {
+      const slash = path.lastIndexOf("/");
+      if (slash > 0) ensureDirectory(this.fs, path.slice(0, slash));
+      return new Promise((resolve, reject) => this.fs.writeFile({
+        filePath: path, data, success: resolve, fail: (err) => reject(new Error(`UnityPlugin: ${path}: ${err && err.errMsg}`)),
+      }));
+    }
     hideLoadingPage() {}
+    showAbort() {}
     setGameStage() {}
     setDataCDN(cdn) { this.config.DATA_CDN = cdn; }
     setPreloadList(list) { this._preloadList = Array.isArray(list) ? list.slice() : []; }
@@ -449,6 +465,18 @@ export function createUnityPlugin(options) {
     writeLog(...args) { console.log(...args); }
     writeWarn(...args) { console.warn(...args); }
     printErr(...args) { console.error(...args); }
+    // What a split game's own code tells the plugin as it loads its second part. The platform's plugin reports it to the
+    // splitter's tool, which decides by it what the first part should hold.
+    beforeLoadSubWasm() {}
+    subWasmDownloaded() { if (this._secondPart) this._secondPart.resolve(); }
+    subWasmDownloadError(error) {
+      if (this._secondPart) this._secondPart.reject(new Error(`UnityPlugin: the subpackage wasmcode1: ${error && error.errMsg}`));
+    }
+    subWasmCompiled() {}
+    reportWaitTime() {}
+    reportCalledFuncs() {}
+    startFetchJsCode() {}
+    reportInvokeWasmFuncInfo() {}
     // A video drawn by the platform's own view (iOS): none here, so the SDK plays it as an ordinary video.
     createWKVideo() { return null; }
 
@@ -461,7 +489,7 @@ export function createUnityPlugin(options) {
           runTimeMs: now - this._launchedAt,
           loadDataPackageFromSubpackage: !!this.config.loadDataPackageFromSubpackage,
           isVisible: this.isVisible,
-          useCodeSplit: false,
+          useCodeSplit: this._split,
           isHighPerformance: false,
           needDownloadDataPackage: !this.config.loadDataPackageFromSubpackage,
         },
@@ -491,6 +519,27 @@ export function createUnityPlugin(options) {
       return download(wx, `${cdn}/${ns.dataFileSubPrefix || ""}${file}`);
     }
 
+    // A game whose code was split (`unityNamespace.useWasmCodeSplit`). The platform's tool cuts a game's WebAssembly in two -- what a launch needs in the
+    // `wasmcode` subpackage, the rest in `wasmcode1` -- and puts the code that joins them in the game's package, on
+    // unityNamespace. The plugin's part is to call it around the first part's instantiation:
+    //
+    //   - `preInstantiateWasm(_, imports)` adds what the parts import from each other (`asm2wasm`, `primary`, `wasm_split`);
+    //   - `postInstantiateWasm(imports, result, receive)` hands the first part's exports to the second, and `receive` the
+    //     instance once the engine may start;
+    //   - `compileSubWasm()` fetches the second part, telling the manager when it has (`subWasmDownloaded`).
+    //
+    // When the first part calls a function it does not have, that code loads the second. On Android it does so where it
+    // stands, inside the call, with `new WXWebAssembly.Instance(path)` -- after a wait for the subpackage that holds the
+    // thread (`loadSubpackage`'s `waiterMode`), if it is not there yet, which no engine here can do. So the second part is
+    // fetched before the engine starts, and is only ever compiled inside a call.
+    _instantiateSplit(ns, path, imports, receive) {
+      const secondPart = new Promise((resolve, reject) => { this._secondPart = { resolve, reject }; });
+      ns.compileSubWasm();
+      ns.preInstantiateWasm(path, imports);
+      return Promise.all([globalThis.WXWebAssembly.instantiate(path, imports), secondPart])
+        .then(([result]) => ns.postInstantiateWasm(imports, result, receive));
+    }
+
     startGame() {
       if (this._started) return;
       this._started = true;
@@ -500,6 +549,13 @@ export function createUnityPlugin(options) {
         this._error(new Error("UnityPlugin: unityNamespace.UnityModule, the engine's factory, is not there"));
         return;
       }
+      this._split = !!ns.useWasmCodeSplit;
+      // The splitter's code finds the build's files, and logs its steps, by the namespace.
+      const names = { GAME_NAME: c.GAME_NAME, CODE_FILE_MD5: c.CODE_FILE_MD5, DATA_FILE_MD5: c.DATA_FILE_MD5, eventLog: this.Logger.eventLog };
+      const name = (namespace) => {
+        for (const key of Object.keys(names)) if (namespace[key] === undefined) namespace[key] = names[key];
+      };
+      name(ns);
       this._emit(LAUNCH.launchPlugin);
       const UnityLoader = Object.assign(ns.UnityLoader || {}, {
         SystemInfo: systemInfo(wx, c),
@@ -520,6 +576,18 @@ export function createUnityPlugin(options) {
       // The engine names its canvas by id for its input and its CSS selector (jsCanvasSelector): a mini-game canvas has
       // none of its own.
       if (canvas && !canvas.id) canvas.id = "canvas";
+      const persistentDirectory = () => persistentFileSystem(ns.FS, this.fs, `${wx.env.USER_DATA_PATH}/__UNITY_IDBFS`);
+      const mountPersistent = (type) => {
+        const FS = ns.FS;
+        FS.mkdir("/idbfs");
+        const node = FS.mount(type, { autoPersist: !!Module.autoSyncPersistentDataPath }, "/idbfs");
+        Module.addRunDependency("JS_FileSystem_Mount");
+        FS.syncfs(true, (error) => {
+          if (error) manager._error(error);
+          Module.removeRunDependency("JS_FileSystem_Mount");
+        });
+        return node;
+      };
       const Module = {
         canvas,
         IsWxGame: true,
@@ -534,22 +602,23 @@ export function createUnityPlugin(options) {
         instantiateWasm(imports, receive) {
           manager._emit(LAUNCH.loadWasm);
           wasmcode
-            .then(() => globalThis.WXWebAssembly.instantiate(codePath, imports))
-            .then((result) => receive(result.instance, result.module))
+            .then(() => (manager._split ? manager._instantiateSplit(ns, codePath, imports, receive)
+              : globalThis.WXWebAssembly.instantiate(codePath, imports).then((result) => receive(result.instance, result.module))))
             .catch((error) => manager._error(error));
           return {};
         },
+        calledMainCb() { manager.mainCalled = true; },
         wasmInstantiated() { manager._emit(LAUNCH.compileWasm); },
-        // /idbfs on the game's user data rather than IndexedDB (persistentFileSystem).
-        tuanjieFileSystemInit() {
-          const FS = ns.FS;
-          FS.mkdir("/idbfs");
-          FS.mount(persistentFileSystem(FS, manager.fs, `${wx.env.USER_DATA_PATH}/__UNITY_IDBFS`), {}, "/idbfs");
-          Module.addRunDependency("JS_FileSystem_Mount");
-          FS.syncfs(true, (error) => {
-            if (error) manager._error(error);
-            Module.removeRunDependency("JS_FileSystem_Mount");
-          });
+        // /idbfs on the game's user data rather than IndexedDB (persistentFileSystem). Tuanjie's framework and Unity's
+        // each have a hook of their own to mount it.
+        tuanjieFileSystemInit() { mountPersistent(persistentDirectory()); },
+        unityFileSystemInit() {
+          // Unity's writes it back through IDBFS itself, whenever the engine asks or -- with autoSyncPersistentDataPath --
+          // a file changes, to the mount it kept, and only if it was told there is an IndexedDB. So it stays IDBFS, with
+          // the user data for its database.
+          const own = persistentDirectory();
+          Module.indexedDB = true;
+          Module.__unityIdbfsMount = mountPersistent(ns.IDBFS ? Object.assign(ns.IDBFS, { syncfs: own.syncfs }) : own);
         },
         preRun: [() => {
           // The data package's files, where the engine reads them: the root of its file system.
@@ -561,13 +630,13 @@ export function createUnityPlugin(options) {
           }
           files = null;
           manager._emit(LAUNCH.readAssets);
-          manager.gameInstance = Module;
           for (const callback of manager._prepared) {
             try { callback(Module); } catch (error) { manager._error(error); }
           }
         }],
       };
       this.Module = Module;
+      this.gameInstance.Module = Module;
       // The engine starts once its code's subpackage is there, after startGame has returned: game.js publishes the
       // manager as GameGlobal.manager only then, and the engine calls it from its first line.
       const data = this._dataPackage();
@@ -580,7 +649,10 @@ export function createUnityPlugin(options) {
           const global = globalThis.GameGlobal || globalThis;
           global.Module = Module;
           ns.Module = Module;
-          if (global.unityNamespace && global.unityNamespace !== ns) global.unityNamespace.Module = Module;
+          if (global.unityNamespace && global.unityNamespace !== ns) {
+            global.unityNamespace.Module = Module;
+            name(global.unityNamespace);
+          }
           const ready = ns.UnityModule(Module);
           data
             .then((buffer) => {
