@@ -74,6 +74,7 @@ if (!globalThis.__migoWxAdapterInjected) {
     if (desc) Object.defineProperty(wx, WX_NAMES[key] || key, desc);
   }
 
+  speakWxUserDataPath(wx, globalThis.migo);
   for (const name of ["authorize", "getSetting", "openSetting"]) speakWxScopes(wx, name);
 
   Object.defineProperty(globalThis, "wx", {
@@ -87,6 +88,19 @@ if (!globalThis.__migoWxAdapterInjected) {
   // Tuanjie (Unity) mini-game export (src/plugins/unity.js).
   registerPluginProvider("UnityPlugin", createUnityPlugin);
   installRequirePlugin(globalThis, globalThis.migo);
+}
+
+// The user data directory by the platform's URL of it, `wxfile://usr`, which every client of it answers: content tells its
+// own cached files from remote ones by how their path starts. A Cocos Creator game that loads its textures' compressed
+// files in their place knows a cached one by `wxfile://usr/gamecaches/`; told `/user`, it asked its cache for files that
+// are not in it, and its login page never came. An engine whose calls take the URL as they take `/user` says so on its
+// env; one from before keeps its own path. Trying the URL would not tell: a host may run the adapter before the game's
+// files are mounted.
+function speakWxUserDataPath(wx, migo) {
+  const { env } = migo;
+  if (typeof env !== "object" || env === null) return;
+  if (env[Symbol.for("migo.localFileUrls")] !== true) return;
+  wx.env = { ...env, USER_DATA_PATH: "wxfile://usr" };
 }
 
 // Makes `wx[name]` take and answer the friend scope by the platform's name. The engine refuses a scope it does not
