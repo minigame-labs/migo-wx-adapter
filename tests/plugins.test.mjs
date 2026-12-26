@@ -139,8 +139,10 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
     cocos: { provider: "wx7095f7fa398a2f30", version: "3.8.0", path: "cocos/" },
     noManifest: { provider: "wx01", version: "1", path: "missing" },
     noPath: { provider: "wx02", version: "1" },
+    released: { provider: "wx03", version: "3.5.1" },
   } });
-  const files = { "game.json": gameJson, "cocos/plugin.json": JSON.stringify({ main: "./base.js" }) };
+  const files = { "game.json": gameJson, "cocos/plugin.json": JSON.stringify({ main: "./base.js" }),
+    "released/plugin.json": JSON.stringify({ main: "base.js" }) };
   const loaded = [];
   const global = {
     // The engine's package module loader: what it evaluates a package file as, by the file's path in the package.
@@ -154,6 +156,10 @@ function dataPackage(entries, magic = "TuanjieWebData1.0\0") {
   const chunk = global.requirePlugin("cocos/coordinates-converts-utils-bf8713a9.js");
   assert.deepEqual(chunk, { file: "/cocos/coordinates-converts-utils-bf8713a9.js" }, "a file of the plugin, by its path in the plugin");
   assert.deepEqual(loaded, ["/cocos/base.js", "/cocos/coordinates-converts-utils-bf8713a9.js"], "each loaded once, from the package root");
+
+  // A released package declares the engine without the path, and still has its folder.
+  assert.deepEqual(global.requirePlugin("released/2d.js"), { file: "/released/2d.js" }, "found in the folder of its name");
+  assert.deepEqual(global.requirePlugin("released"), { file: "/released/base.js" }, "and so is its entry");
 
   assert.throws(() => global.requirePlugin("noManifest"), /plugin "noManifest" has no readable missing\/plugin.json/,
     "a plugin folder without its plugin.json names no entry");

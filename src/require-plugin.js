@@ -9,8 +9,10 @@
 // A game engine plugin (the platform's "game engine plugin", how Cocos Creator and others ship an engine the platform caches for
 // every game that uses it) is declared with a `path` as well: the folder of the package that holds the plugin's code, its
 // plugin.json naming the entry (`main`). The developer tool runs the plugin from that folder, and so does this adapter
-// where it carries no provider of the plugin: `requirePlugin(alias)` is the entry's exports, and
-// `requirePlugin("alias/file.js")` -- which an engine plugin's loader makes for each of its chunks -- any file of it.
+// where it carries no provider of the plugin. A released package may declare the plugin without the `path`, which only the
+// tool reads: the folder is then the one of the plugin's own name, if it holds a plugin.json. `requirePlugin(alias)` is
+// the entry's exports, and `requirePlugin("alias/file.js")` -- which an engine plugin's loader makes for each of its
+// chunks -- any file of it.
 // They are package modules, loaded by their path in the package whoever asks: a plugin's files are the plugin's, not
 // the requiring file's neighbours.
 
@@ -33,10 +35,18 @@ function declaredPlugins(migo) {
   }
 }
 
-// The folder a declared plugin's code is in, without its surrounding slashes, or null when it gives none.
-function pluginFolder(declaration) {
+// The folder a declared plugin's code is in, without its surrounding slashes: the one it gives, else the one of its own
+// name where the package has a plugin there; null when there is neither.
+function pluginFolder(migo, alias, declaration) {
   const path = declaration && typeof declaration.path === "string" ? declaration.path.replace(/^\/+|\/+$/g, "") : "";
-  return path === "" ? null : path;
+  if (path !== "") return path;
+  if (!declaration) return null;
+  try {
+    migo.getFileSystemManager().accessSync(`${alias}/plugin.json`);
+    return alias;
+  } catch {
+    return null;
+  }
 }
 
 // The entry of the plugin in `folder`: its plugin.json's `main`, by the package path of both.
@@ -70,7 +80,7 @@ export function installRequirePlugin(global, migo) {
       }
       const declaration = declared && declared[alias];
       const factory = file === "" ? providers.get(alias) : undefined;
-      const folder = pluginFolder(declaration);
+      const folder = pluginFolder(migo, alias, declaration);
       let exports;
       if (factory) {
         exports = factory(options === undefined ? {} : options, declaration);
