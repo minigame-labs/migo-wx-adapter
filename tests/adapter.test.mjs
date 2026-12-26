@@ -11,6 +11,7 @@ const fakeMigo = {
   getSystemInfoSync: () => ({ platform: "android" }),
   onTouchStart: (cb) => cb,
   clearStorage: () => {},
+  env: Object.defineProperty({ USER_DATA_PATH: "/user", CACHE_PATH: "/cache" }, Symbol.for("migo.localFileUrls"), { value: true }),
   // migo's brand-free name for an API wx names after itself.
   updateHostApp: () => {},
   // The engine's scopes: it refuses one it does not define, before its host hears of it.
@@ -106,7 +107,8 @@ assert.equal(wx.clearStorage, fakeMigo.clearStorage);
 const SPEAK_SCOPES = ["authorize", "getSetting", "openSetting"];
 const OPEN_DATA_ONLY = ["getFriendCloudStorage", "getGroupCloudStorage", "getUserCloudStorage"];
 for (const key of Object.getOwnPropertyNames(fakeMigo)) {
-  if (key === "updateHostApp" || OPEN_DATA_ONLY.includes(key)) continue;
+  // env's user data directory is the platform's URL of it (below).
+  if (key === "updateHostApp" || key === "env" || OPEN_DATA_ONLY.includes(key)) continue;
   if (SPEAK_SCOPES.includes(key)) {
     assert.equal(typeof wx[key], "function", `wx.${key}`);
     continue;
@@ -211,6 +213,16 @@ assert.equal(new WXW.Instance("wasm/add.wasm").exports.add(1, 1), 2, "and a plai
 assert.equal(new WXW.Instance(module, {}).exports.add(6, 1), 7, "a Module is instantiated");
 assert.ok(inPlace instanceof WebAssembly.Instance && inPlace instanceof WXW.Instance);
 assert.throws(() => new WXW.Instance("wasm/missing.wasm.br", {}), /no such file/, "a missing file is thrown");
+
+// The user data directory is the platform's URL of it, and the rest of env the engine's. An engine whose file calls do not
+// take the URL keeps its own path.
+assert.deepEqual(wx.env, { USER_DATA_PATH: "wxfile://usr", CACHE_PATH: "/cache" });
+assert.equal(fakeMigo.env.USER_DATA_PATH, "/user", "the engine's own is not touched");
+fakeMigo.env = { USER_DATA_PATH: "/user", CACHE_PATH: "/cache" };
+delete globalThis.__migoWxAdapterInjected;
+delete globalThis.requirePlugin;
+await import("../src/index.js?an-engine-of-before");
+assert.equal(globalThis.wx.env.USER_DATA_PATH, "/user", "an engine that does not take the URL");
 
 // Idempotency on re-entry is exercised in bundle.test.mjs, which runs the
 // raw script twice via vm.runInContext -- ESM import caching makes a second
