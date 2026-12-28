@@ -23,7 +23,11 @@ Beside `wx` the adapter publishes the platform's two other globals a mini-game r
 
 ## Install
 
-Plain ESM source -- no build step required.
+The package is not on npm yet. Install it from GitHub; it is plain ESM source and needs no build step.
+
+```sh
+npm install github:minigame-labs/migo-wx-adapter
+```
 
 ```js
 // game entry, BEFORE content that references `wx` runs
@@ -104,9 +108,8 @@ there) and `manager.gameInstance.Module`; the build's configuration on the names
 (`src/plugins/unity-cache.js`), by the settings and predicates of its `unity-namespace.js` (`isCacheableFile`, `maxStorage`,
 `releaseMemorySize`, `isErasableFile`, `bundleHashLength`): asset bundles are read from there, and the SDK's audio plays
 from there. What the platform's own plugin adds for its product -- a launch cover, launch reports -- is not here: the
-launch events still fire, and reports go nowhere. The migo-conformance suite builds a
-Tuanjie level through the editor's mini-game export and runs it on migo with this adapter
-(`games/tuanjie`, `game-tuanjie-cube-drop-minigame`).
+launch events still fire, and reports go nowhere. Verified with a
+Tuanjie level built by the editor's mini-game export.
 
 ## Layout
 
