@@ -23,7 +23,11 @@ migo 运行时默认只安装 `migo`。任何规模下 `wx` 都不是内置的�
 
 ## 安装
 
-纯 ESM 源码——无需构建步骤。
+目前没有发布到 npm，请从 GitHub 安装。源码是纯 ESM，不需要构建。
+
+```sh
+npm install github:minigame-labs/migo-wx-adapter
+```
 
 ```js
 // 游戏入口，需在引用 `wx` 的内容运行之前执行
@@ -94,8 +98,8 @@ RuntimeConfig config = new RuntimeConfig.Builder(context)
 引擎的持久目录 `/idbfs`（PlayerPrefs、存档）存在游戏的用户数据目录而不是 IndexedDB；`UnityLoader.SystemInfo`；引擎模块发布为 `GameGlobal.Module`、`unityNamespace.Module`（SDK 的音频从后者读）与 `manager.gameInstance.Module`；构建配置写到 namespace 上。
 做过代码分包（`wasmcode1`）的游戏，等两部分都到齐才启动。游戏从 CDN 下载的文件存进它的用户数据目录（`src/plugins/unity-cache.js`），
 规则取自游戏自己的 `unity-namespace.js`（`isCacheableFile`、`maxStorage`、`releaseMemorySize`、`isErasableFile`、`bundleHashLength`）：资源包从那里读，SDK 的音频从那里播。
-平台自家插件为其产品附加的部分——启动封面、启动上报——这里没有：启动事件照常触发，上报不发往任何地方。migo-conformance
-套件用编辑器的小游戏导出构建一个团结关卡，经本适配层在 migo 上运行（`games/tuanjie`，`game-tuanjie-cube-drop-minigame`）。
+平台自家插件为其产品附加的部分——启动封面、启动上报——这里没有：启动事件照常触发，上报不发往任何地方。已用
+编辑器的小游戏导出构建的团结关卡验证。
 
 ## 目录结构
 
