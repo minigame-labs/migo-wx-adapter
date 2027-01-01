@@ -18,7 +18,8 @@
 // this adapter is a naming/shaping layer, not new behavior. If migo does
 // not implement a given wx API, `wx.thatApi` is `undefined` here exactly
 // as it is on `migo` directly; this adapter cannot manufacture capabilities
-// the runtime doesn't have. Beside wx it publishes the platform's own globals
+// the runtime doesn't have. The one exception is wx.getGPU, whose answer
+// says that there is no WebGPU. Beside wx it publishes the platform's own globals
 // a mini-game reaches for -- WXWebAssembly and requirePlugin -- written in
 // terms of migo.*, and takes away what the engine publishes and the platform's
 // main domain does not have, which mini-game code decides by: Web Audio's
@@ -73,6 +74,10 @@ if (!globalThis.__migoWxAdapterInjected) {
     const desc = Object.getOwnPropertyDescriptor(globalThis.migo, key);
     if (desc) Object.defineProperty(wx, WX_NAMES[key] || key, desc);
   }
+
+  // The platform's way to WebGPU, which answers undefined where there is none: games call it to find out, and take WebGL
+  // then. Without the function that call throws, and the game stops there. An engine with WebGPU has its own.
+  if (!("getGPU" in wx)) wx.getGPU = function getGPU() { return undefined; };
 
   speakWxUserDataPath(wx, globalThis.migo);
   for (const name of ["authorize", "getSetting", "openSetting"]) speakWxScopes(wx, name);
