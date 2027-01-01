@@ -116,6 +116,11 @@ for (const key of Object.getOwnPropertyNames(fakeMigo)) {
   assert.equal(wx[key], fakeMigo[key], `wx.${key} === migo.${key}`);
 }
 
+// The platform's way to WebGPU answers undefined where there is none, and games call it to find out before they take WebGL.
+assert.equal(typeof wx.getGPU, "function", "wx.getGPU is there to be asked");
+assert.equal(wx.getGPU(), undefined, "and answers that there is no WebGPU");
+assert.equal("getGPU" in fakeMigo, false, "migo itself is left as it was");
+
 // 3. An API wx names after the platform reaches wx under that name, and only
 //    under it.
 // The friend scope goes by the platform's name on this side: asked for, in the table of decisions, and in a refusal.

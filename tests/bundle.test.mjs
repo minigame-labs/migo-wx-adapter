@@ -39,6 +39,13 @@ assert.equal(sandbox.wx.getSystemInfoSync, fakeMigo.getSystemInfoSync);
 assert.equal(sandbox.wx.getGamepads, fakeMigo.getGamepads, "wx.getGamepads === migo.getGamepads");
 assert.equal(sandbox.wx.onGamepadConnected, fakeMigo.onGamepadConnected);
 
+// An engine without WebGPU says so through wx.getGPU(); one that has it answers for itself.
+assert.equal(vm.runInContext("wx.getGPU()", sandbox), undefined, "no WebGPU, and the call does not throw");
+const withGpu = { console, migo: { ...fakeMigo, getGPU: () => "the engine's" } };
+vm.createContext(withGpu);
+vm.runInContext(bundleSrc, withGpu, { filename: bundlePath });
+assert.equal(withGpu.wx.getGPU, withGpu.migo.getGPU, "the engine's own getGPU is kept");
+
 // 3. Idempotent: re-evaluating the bundle doesn't rebuild wx or throw.
 const wxBefore = sandbox.wx;
 vm.runInContext(bundleSrc, sandbox, { filename: bundlePath });
